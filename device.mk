@@ -99,6 +99,7 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.surface_flinger.supports_background_blur=0 \
     ro.vendor.qcom.soc.enable_modem_services=0 \
     vendor.hwc.drm.ctm=GPU \
+    vendor.hwc.drm.scale_with_gpu=1 \
     vendor.powerhal.disp.idle_support=0 \
     vendor.powerhal.interaction.min=1000 \
     vendor.powerhal.interaction.max=2000 \
