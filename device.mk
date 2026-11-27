@@ -45,6 +45,7 @@ PRODUCT_PACKAGES += \
     init.recovery.thinksmart.rc \
     ThinkSmartSettings \
     tsv-buttons \
+    thinksmart_gpu_watchdog \
     watchdogd \
     watchdogd.recovery
 
