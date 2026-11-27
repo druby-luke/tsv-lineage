@@ -18,7 +18,10 @@ import java.util.Locale;
 /**
  * Scene 4: typical app motion. Screen A is a 5x8 grid of 40 elevated cards, each running a
  * staggered infinite ValueAnimator on scale, alpha and elevation (shadows). Every 3 s the
- * scene cross-fades (400 ms) between screen A and a detail screen B.
+ * scene cross-fades (400 ms) between screen A and a detail screen B. Screen B has a
+ * time-driven highlight sliding over its rows and a progress bar, so the window has new
+ * content on every vsync in both phases (a static screen would produce no frames, which
+ * would look like missed vsyncs).
  */
 public class AnimSceneActivity extends SceneActivity {
     private static final int COLS = 5, ROWS = 8;
@@ -26,7 +29,7 @@ public class AnimSceneActivity extends SceneActivity {
     private static final long FADE_MS = 400;
 
     private final List<ValueAnimator> animators = new ArrayList<>();
-    private View screenA, screenB;
+    private View screenA, screenB, highlight, progress;
     private int shownPhase;
 
     @Override
@@ -94,6 +97,15 @@ public class AnimSceneActivity extends SceneActivity {
     }
 
     private View buildDetail() {
+        FrameLayout f = new FrameLayout(this);
+        highlight = new View(this);
+        GradientDrawable hb = new GradientDrawable();
+        hb.setCornerRadius(dp(8));
+        hb.setColor(0x3380CBC4);
+        highlight.setBackground(hb);
+        progress = new View(this);
+        progress.setBackgroundColor(0xFF80CBC4);
+        progress.setPivotX(0f);
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
         l.setBackgroundColor(0xFF263238);
@@ -119,12 +131,21 @@ public class AnimSceneActivity extends SceneActivity {
             lp.topMargin = dp(10);
             l.addView(row, lp);
         }
-        return l;
+        f.addView(l, new FrameLayout.LayoutParams(-1, -1));
+        // Highlight bar over the rows (moved in onTick), progress bar at the top.
+        f.addView(highlight, new FrameLayout.LayoutParams(-1, dp(56)));
+        f.addView(progress, new FrameLayout.LayoutParams(-1, dp(6)));
+        return f;
     }
 
     @Override
     protected void onTick(float t) {
         if (animators.isEmpty()) return;
+        int h = screenB.getHeight();
+        if (h > 0) {
+            highlight.setTranslationY(dp(110) + (h - dp(200)) * tri(t, 2.4f));
+            progress.setScaleX((t % 1.5f) / 1.5f);
+        }
         if (!animators.get(0).isStarted()) for (ValueAnimator a : animators) a.start();
         int phase = (int) (t / SWITCH_S) % 2;
         if (phase != shownPhase) {

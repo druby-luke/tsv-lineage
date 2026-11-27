@@ -12,6 +12,12 @@ import android.view.Choreographer;
 import android.view.Display;
 import android.view.View;
 import android.view.WindowManager;
+import android.graphics.Typeface;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.TextView;
 import android.window.OnBackInvokedDispatcher;
 
 import org.json.JSONException;
@@ -47,7 +53,7 @@ abstract class SceneActivity extends Activity implements Choreographer.FrameCall
             error = "watchdog timeout";
             Log.w(Bench.TAG, "scene=" + sceneId + " watchdog fired");
             if (collector.isMeasuring()) collector.stop();
-            deliver(new JSONObject());
+            deliver(failureExtras());
         }
     };
 
@@ -63,6 +69,18 @@ abstract class SceneActivity extends Activity implements Choreographer.FrameCall
     protected void onMeasureStart() {}
 
     protected void onMeasureStop() {}
+
+    /** Extra watchdog time for scenes with a long preparation step. */
+    protected long extraTimeoutMs() { return 0; }
+
+    /** Extras to keep when the scene fails or times out (e.g. which step got stuck). */
+    protected JSONObject failureExtras() { return new JSONObject(); }
+
+    /** Records an error without stopping the scene (reported as the result's "error"). */
+    protected final void noteError(String why) {
+        if (error == null) error = why;
+        Log.w(Bench.TAG, "scene=" + sceneId + " error=" + why);
+    }
 
     /** Scene-specific numbers, added to the result under "extra". */
     protected void collectExtras(ExtrasCallback cb) { cb.done(null); }
@@ -80,15 +98,52 @@ abstract class SceneActivity extends Activity implements Choreographer.FrameCall
             refreshHz = d.getRefreshRate();
             periodMs = 1000f / refreshHz;
         }
+        collector.setPeriodMs(periodMs);
         setContentView(createContent());
+        if (getIntent().getBooleanExtra(Bench.EXTRA_OVERLAY, false)) addOverlay();
         collector.attach(getWindow());
         ticking = true;
         Choreographer.getInstance().postFrameCallback(this);
-        main.postDelayed(watchdog, warmupMs + durationMs + 30000L);
+        main.postDelayed(watchdog, warmupMs + durationMs + 30000L + extraTimeoutMs());
         if (readyOnCreate()) main.post(this::sceneReady);
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT, () -> fail("cancelled"));
     }
+
+    // ---- optional overlay (off by default: it is an extra view that redraws once per second)
+
+    private TextView overlay;
+    private int ovFrames, ovMissed;
+
+    private void addOverlay() {
+        overlay = new TextView(this);
+        overlay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        overlay.setTypeface(Typeface.MONOSPACE);
+        overlay.setTextColor(0xFFFFFFFF);
+        overlay.setBackgroundColor(0x99000000);
+        overlay.setPadding(dp(12), dp(6), dp(12), dp(6));
+        overlay.setText("warm-up");
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.START);
+        lp.setMargins(dp(8), dp(8), dp(8), dp(48));
+        addContentView(overlay, lp);
+        main.postDelayed(overlayTick, 1000);
+    }
+
+    private final Runnable overlayTick = new Runnable() {
+        @Override public void run() {
+            if (overlay == null || delivered) return;
+            if (collector.isMeasuring()) {
+                int f = collector.liveFrames(), m = collector.liveMissed();
+                overlay.setText(String.format(java.util.Locale.US, "%s  %2d fps  missed %d (+%d)",
+                        sceneId, f - ovFrames, m, m - ovMissed));
+                ovFrames = f;
+                ovMissed = m;
+            }
+            main.postDelayed(this, 1000);
+        }
+    };
 
     static void applyOrientation(Activity a, String o) {
         if (o == null || o.isEmpty() || "portrait".equals(o)) {
@@ -124,7 +179,7 @@ abstract class SceneActivity extends Activity implements Choreographer.FrameCall
         error = why;
         Log.w(Bench.TAG, "scene=" + sceneId + " error=" + why);
         if (collector.isMeasuring()) collector.stop();
-        deliver(new JSONObject());
+        deliver(failureExtras());
     }
 
     private void beginMeasure() {
@@ -162,7 +217,8 @@ abstract class SceneActivity extends Activity implements Choreographer.FrameCall
         main.removeCallbacks(watchdog);
         JSONObject r;
         try {
-            r = collector.result(periodMs);
+            r = collector.result();
+            r.put("version", FrameCollector.VERSION);
             r.put("scene", sceneId);
             Bench.Scene s = Bench.find(sceneId);
             r.put("title", s != null ? s.title : sceneId);
@@ -175,6 +231,7 @@ abstract class SceneActivity extends Activity implements Choreographer.FrameCall
             r.put("density_dpi", dm.densityDpi);
             Stats.put(r, "animator_duration_scale", ValueAnimator.getDurationScale());
             if (interrupted) r.put("interrupted", true);
+            if (overlay != null) r.put("overlay", true);
             if (error != null) r.put("error", error);
             if (extras != null) r.put("extra", extras);
         } catch (JSONException e) {

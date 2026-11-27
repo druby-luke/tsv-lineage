@@ -3,12 +3,19 @@ package org.tsv.bench;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.AbsoluteSizeSpan;
+import android.text.style.ForegroundColorSpan;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.Display;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -23,41 +30,57 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Launcher: "Run all" plus one button per scene. Also drives unattended runs:
- *   am start -n org.tsv.bench/.MainActivity --ez autorun true --es label NAME
- *      [--ei duration 15] [--ei warmup 2] [--es scenes list,layers,...] [--es orientation portrait]
- * When a run finishes: JSON in getExternalFilesDir(), logcat "TsvBench: DONE file=<path>".
+ *   am start -n org.tsv.bench/.MainActivity --ez autorun true --es label NAME [--es runid ID]
+ *      [--ei duration 15] [--ei warmup 2] [--es scenes list,layers,...]
+ *      [--es orientation portrait] [--ez overlay true]
+ * When a run finishes: JSON in getExternalFilesDir(), logcat
+ *   "TsvBench: DONE label=<label> run=<runid> file=<path>".
  */
 public class MainActivity extends Activity {
     private static final int REQ = 1;
 
+    // Colors (dark UI, light text).
+    private static final int BG = 0xFF101418, CARD = 0xFF1C232B, FG = 0xFFECEFF1,
+            DIM = 0xFFB0BEC5, ACCENT = 0xFF2E7D32, BTN = 0xFF2B3640,
+            GOOD = 0xFF81C784, WARN = 0xFFFFD54F, BAD = 0xFFE57373;
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ArrayDeque<String> queue = new ArrayDeque<>();
     private final List<JSONObject> runResults = new ArrayList<>();
+    private final Map<String, JSONObject> lastByScene = new HashMap<>();
+    private final Map<String, Button> sceneButtons = new HashMap<>();
+    private final List<Button> buttons = new ArrayList<>();
     private boolean running;
     private String current;
     private String label = "manual";
+    private String runId = "";
     private String orientation = "portrait";
+    private boolean overlay;
     private int warmupMs = 2000, durationMs = 15000;
     private long runStartMs;
-    private TextView status, table;
-    private final List<Button> buttons = new ArrayList<>();
+    private TextView info, status;
+    private LinearLayout results;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setContentView(buildUi());
+        loadLastResults();
         if (savedInstanceState == null) handleIntent(getIntent());
     }
 
@@ -68,6 +91,10 @@ public class MainActivity extends Activity {
         handleIntent(intent);
     }
 
+    static String sanitize(String s) {
+        return s.replaceAll("[^A-Za-z0-9._-]", "_");
+    }
+
     private void handleIntent(Intent i) {
         if (i == null || !i.getBooleanExtra("autorun", false)) return;
         if (running) {
@@ -75,9 +102,12 @@ public class MainActivity extends Activity {
             return;
         }
         String l = i.getStringExtra("label");
-        label = (l == null || l.isEmpty()) ? "autorun" : l;
+        label = sanitize((l == null || l.isEmpty()) ? "autorun" : l);
+        String r = i.getStringExtra("runid");
+        runId = sanitize(r == null || r.isEmpty() ? String.valueOf(System.currentTimeMillis()) : r);
         durationMs = 1000 * i.getIntExtra("duration", 15);
         warmupMs = 1000 * i.getIntExtra("warmup", 2);
+        overlay = i.getBooleanExtra("overlay", false);
         String o = i.getStringExtra("orientation");
         if (o != null) orientation = o;
         SceneActivity.applyOrientation(this, orientation);
@@ -88,14 +118,42 @@ public class MainActivity extends Activity {
         } else {
             for (String s : sc.split(",")) if (Bench.find(s.trim()) != null) ids.add(s.trim());
         }
-        Log.i(Bench.TAG, "AUTORUN label=" + label + " scenes=" + String.join(",", ids)
-                + " duration_ms=" + durationMs + " warmup_ms=" + warmupMs);
+        Log.i(Bench.TAG, "AUTORUN label=" + label + " run=" + runId + " scenes=" + String.join(",", ids)
+                + " duration_ms=" + durationMs + " warmup_ms=" + warmupMs + " overlay=" + overlay);
+        info.setText(buildInfo());
         // Let the launch animation and first layout settle before the first scene.
         main.postDelayed(() -> startRun(ids), 1500);
     }
 
+    // ---- UI --------------------------------------------------------------------------
+
+    private TextView text(float sp, int color) {
+        TextView t = new TextView(this);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        t.setTextColor(color);
+        return t;
+    }
+
+    private Button button(CharSequence label, int color) {
+        Button b = new Button(this);
+        b.setAllCaps(false);
+        b.setText(label);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        b.setTextColor(FG);
+        b.setMinHeight(dp(72));
+        b.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(12));
+        bg.setColor(color);
+        b.setBackground(bg);
+        b.setPadding(dp(12), dp(10), dp(12), dp(10));
+        return b;
+    }
+
     private View buildUi() {
         ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        sv.setFillViewport(true);
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(16);
@@ -107,46 +165,80 @@ public class MainActivity extends Activity {
             return WindowInsets.CONSUMED;
         });
 
-        TextView title = new TextView(this);
+        TextView title = text(34, FG);
         title.setText("TsvBench");
-        title.setTextSize(28);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
         l.addView(title);
 
-        status = new TextView(this);
-        status.setTextSize(13);
-        status.setText(buildInfo());
+        info = text(16, DIM);
+        info.setText(buildInfo());
+        l.addView(info);
+
+        status = text(20, FG);
+        status.setPadding(0, dp(8), 0, dp(8));
+        status.setText("Ready");
         l.addView(status);
 
-        Button all = new Button(this);
-        all.setText("Run all");
+        Button all = button("Run all", ACCENT);
+        all.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+        all.setMinHeight(dp(80));
         all.setOnClickListener(v -> {
             label = "manual";
+            runId = String.valueOf(System.currentTimeMillis());
             List<String> ids = new ArrayList<>();
             for (Bench.Scene s : Bench.SCENES) ids.add(s.id);
             startRun(ids);
         });
-        l.addView(all, new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.bottomMargin = dp(12);
+        l.addView(all, alp);
         buttons.add(all);
 
-        for (Bench.Scene s : Bench.SCENES) {
-            Button b = new Button(this);
-            b.setText(s.title);
+        // 2-column grid of scene buttons; each shows the scene's last result.
+        LinearLayout row = null;
+        for (int i = 0; i < Bench.SCENES.length; i++) {
+            Bench.Scene s = Bench.SCENES[i];
+            if (i % 2 == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                l.addView(row, new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT));
+            }
+            Button b = button(s.title, BTN);
+            b.setMinHeight(dp(96));
             b.setOnClickListener(v -> {
                 label = "manual-" + s.id;
+                runId = String.valueOf(System.currentTimeMillis());
                 List<String> ids = new ArrayList<>();
                 ids.add(s.id);
                 startRun(ids);
             });
-            l.addView(b, new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1f);
+            lp.setMargins(i % 2 == 0 ? 0 : dp(6), dp(6), i % 2 == 0 ? dp(6) : 0, dp(6));
+            row.addView(b, lp);
             buttons.add(b);
+            sceneButtons.put(s.id, b);
+            updateSceneButton(s.id);
         }
 
-        table = new TextView(this);
-        table.setTypeface(Typeface.MONOSPACE);
-        table.setTextSize(11);
-        table.setTextIsSelectable(true);
-        table.setPadding(0, dp(12), 0, 0);
-        l.addView(table);
+        TextView rh = text(24, FG);
+        rh.setText("Results");
+        rh.setTypeface(Typeface.DEFAULT_BOLD);
+        rh.setPadding(0, dp(20), 0, dp(4));
+        l.addView(rh);
+
+        results = new LinearLayout(this);
+        results.setOrientation(LinearLayout.VERTICAL);
+        l.addView(results);
+
+        TextView legend = text(16, DIM);
+        legend.setPadding(0, dp(12), 0, 0);
+        legend.setText("jank = frames the user saw as a hitch: produced 1.5+ refresh periods after "
+                + "the previous frame, or finished after the frame-timeline deadline.\n"
+                + "missed = vsyncs without a new frame. interval = time between produced frames "
+                + "(16.7 ms ideal at 60 Hz).\n"
+                + "cpu = UI thread + RenderThread work, gpu = GPU time, latency = intended vsync "
+                + "to GPU done (pipelining included; NOT a jank measure).");
+        l.addView(legend);
         return sv;
     }
 
@@ -154,8 +246,158 @@ public class MainActivity extends Activity {
         Display d = getDisplay();
         return Build.DISPLAY + "\nAndroid " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT
                 + ")  " + (d != null ? String.format(Locale.US, "%.1f Hz", d.getRefreshRate()) : "")
-                + "\nwarm-up " + warmupMs / 1000 + " s, measure " + durationMs / 1000 + " s per scene";
+                + "\nwarm-up " + warmupMs / 1000 + " s, measure " + durationMs / 1000 + " s per scene"
+                + (overlay ? ", overlay on" : "");
     }
+
+    private void updateSceneButton(String id) {
+        Button b = sceneButtons.get(id);
+        Bench.Scene s = Bench.find(id);
+        if (b == null || s == null) return;
+        SpannableStringBuilder sb = new SpannableStringBuilder(s.title);
+        JSONObject r = lastByScene.get(id);
+        if (r != null) {
+            String line = r.has("error") && Double.isNaN(num(r, "fps")) ? "error"
+                    : Stats.f1(num(r, "fps")) + " fps · jank " + Stats.f1(jank(r)) + "%";
+            int start = sb.length();
+            sb.append('\n').append(line);
+            sb.setSpan(new AbsoluteSizeSpan(18, true), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.setSpan(new ForegroundColorSpan(DIM), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        b.setText(sb);
+    }
+
+    /** One card per scene: 4 key numbers large, secondary numbers below. */
+    private View resultCard(JSONObject r) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(12));
+        bg.setColor(CARD);
+        c.setBackground(bg);
+        c.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        String id = r.optString("scene");
+        Bench.Scene s = Bench.find(id);
+        TextView h = text(22, FG);
+        h.setTypeface(Typeface.DEFAULT_BOLD);
+        h.setText(s != null ? s.title : id);
+        c.addView(h);
+
+        LinearLayout keys = new LinearLayout(this);
+        keys.setOrientation(LinearLayout.HORIZONTAL);
+        keys.setPadding(0, dp(6), 0, dp(6));
+        double fps = num(r, "fps"), jank = jank(r), missed = num(r, "frame_gaps_missed_vsyncs"),
+                p99 = num(r, "frame_interval_ms.p99");
+        keys.addView(keyCell(Stats.f1(fps), "fps", FG), keyLp());
+        keys.addView(keyCell(Stats.f1(jank), "jank %", grade(jank, 1, 5)), keyLp());
+        keys.addView(keyCell(fmtInt(missed), "missed", grade(missed, 5, 30)), keyLp());
+        keys.addView(keyCell(Stats.f1(p99), "interval p99", grade(p99, 20, 34)), keyLp());
+        c.addView(keys);
+
+        StringBuilder sec = new StringBuilder();
+        sec.append("interval p50/p90 ").append(Stats.f1(num(r, "frame_interval_ms.p50"))).append(" / ")
+                .append(Stats.f1(num(r, "frame_interval_ms.p90"))).append(" ms\n")
+                .append("cpu p50/p90 ").append(Stats.f1(num(r, "cpu_ms.p50"))).append(" / ")
+                .append(Stats.f1(num(r, "cpu_ms.p90"))).append(" ms\ngpu p50/p90 ")
+                .append(Stats.f1(num(r, "gpu_ms.p50"))).append(" / ")
+                .append(Stats.f1(num(r, "gpu_ms.p90"))).append(" ms\n")
+                .append("deadline-late ").append(Stats.f1(num(r, "over_deadline_pct"))).append(" %\n")
+                .append("latency p50 ").append(Stats.f1(num(r, "latency_ms.p50"))).append(" ms (not jank)");
+        JSONObject e = r.optJSONObject("extra");
+        if (e != null && e.has("raf")) {
+            sec.append("\nrAF ").append(Stats.f1(num(e, "raf.fps"))).append(" fps, >25 ms ")
+                    .append(Stats.f1(num(e, "raf.over25_pct"))).append(" %\nrAF p50/90/99 ")
+                    .append(Stats.f1(num(e, "raf.p50"))).append(" / ").append(Stats.f1(num(e, "raf.p90")))
+                    .append(" / ").append(Stats.f1(num(e, "raf.p99"))).append(" ms");
+        }
+        if (e != null && e.has("rendered")) {
+            sec.append("\nvideo ").append(Stats.f1(num(e, "render_fps"))).append(" fps shown\nlate-drop ")
+                    .append(fmtInt(num(e, "dropped_late"))).append("  comp-drop ")
+                    .append(fmtInt(num(e, "dropped_compositor"))).append("\n")
+                    .append(e.optString("source")).append(": ").append(e.optString("encoder"))
+                    .append("\n  -> ").append(e.optString("decoder"));
+        }
+        if (e != null && e.has("surface_a_fps")) {
+            sec.append("\nSurfaceView A ").append(Stats.f1(num(e, "surface_a_fps"))).append(" fps");
+        }
+        TextView st = text(18, DIM);
+        st.setTypeface(Typeface.MONOSPACE);
+        st.setText(sec);
+        c.addView(st);
+        if (r.has("error")) {
+            TextView err = text(18, BAD);
+            err.setText("error: " + r.optString("error"));
+            c.addView(err);
+        }
+        return c;
+    }
+
+    private LinearLayout.LayoutParams keyLp() {
+        return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+    }
+
+    private View keyCell(String value, String name, int color) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        TextView v = text(28, color);
+        v.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+        v.setText(value);
+        v.setSingleLine(true);
+        TextView n = text(18, DIM);
+        n.setText(name);
+        c.addView(v);
+        c.addView(n);
+        return c;
+    }
+
+    private static int grade(double v, double ok, double bad) {
+        if (Double.isNaN(v)) return DIM;
+        return v < ok ? GOOD : v < bad ? WARN : BAD;
+    }
+
+    private void showResults(List<JSONObject> rs) {
+        results.removeAllViews();
+        for (JSONObject r : rs) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(10);
+            results.addView(resultCard(r), lp);
+        }
+    }
+
+    /** Fills the scene buttons from the newest results file (results survive app restarts). */
+    private void loadLastResults() {
+        try {
+            File dir = getExternalFilesDir(null);
+            File[] fs = dir == null ? null : dir.listFiles((d, n) -> n.startsWith("results-") && n.endsWith(".json"));
+            if (fs == null) return;
+            java.util.Arrays.sort(fs, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+            for (File f : fs) {
+                byte[] buf = new byte[(int) f.length()];
+                try (FileInputStream in = new FileInputStream(f)) {
+                    int off = 0;
+                    while (off < buf.length) {
+                        int n = in.read(buf, off, buf.length - off);
+                        if (n < 0) break;
+                        off += n;
+                    }
+                }
+                JSONObject root = new JSONObject(new String(buf, StandardCharsets.UTF_8));
+                if (root.optInt("version", 1) < FrameCollector.VERSION) continue;
+                JSONArray arr = root.optJSONArray("scenes");
+                if (arr == null) continue;
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject r = arr.getJSONObject(i);
+                    lastByScene.put(r.optString("scene"), r);
+                }
+            }
+            for (String id : sceneButtons.keySet()) updateSceneButton(id);
+        } catch (Exception e) {
+            Log.w(Bench.TAG, "could not load previous results", e);
+        }
+    }
+
+    // ---- run control -----------------------------------------------------------------
 
     private void startRun(List<String> ids) {
         if (running || ids.isEmpty()) return;
@@ -164,8 +406,8 @@ public class MainActivity extends Activity {
         queue.clear();
         queue.addAll(ids);
         runStartMs = System.currentTimeMillis();
-        for (Button b : buttons) b.setEnabled(false);
-        table.setText("");
+        for (Button b : buttons) { b.setEnabled(false); b.setAlpha(0.5f); }
+        results.removeAllViews();
         runNext();
     }
 
@@ -177,12 +419,13 @@ public class MainActivity extends Activity {
         }
         Bench.Scene s = Bench.find(current);
         status.setText("Running " + s.title + " ...");
-        Log.i(Bench.TAG, "START scene=" + s.id);
+        Log.i(Bench.TAG, "START label=" + label + " run=" + runId + " scene=" + s.id);
         Intent i = new Intent(this, s.cls);
         i.putExtra(Bench.EXTRA_SCENE, s.id);
         i.putExtra(Bench.EXTRA_WARMUP_MS, warmupMs);
         i.putExtra(Bench.EXTRA_DURATION_MS, durationMs);
         i.putExtra(Bench.EXTRA_ORIENTATION, orientation);
+        i.putExtra(Bench.EXTRA_OVERLAY, overlay);
         i.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
         startActivityForResult(i, REQ);
     }
@@ -196,13 +439,16 @@ public class MainActivity extends Activity {
             r = new JSONObject();
             try {
                 r.put("scene", current);
+                r.put("version", FrameCollector.VERSION);
                 r.put("error", "no result (scene closed early?)");
             } catch (JSONException ignored) {
             }
         }
         runResults.add(r);
-        Log.i(Bench.TAG, logLine(r));
-        table.setText(formatTable(runResults));
+        lastByScene.put(current, r);
+        updateSceneButton(current);
+        Log.i(Bench.TAG, logLine(label, runId, r));
+        showResults(runResults);
         current = null;
         // Short pause so the previous window is gone and the system settles.
         main.postDelayed(this::runNext, 1000);
@@ -210,13 +456,14 @@ public class MainActivity extends Activity {
 
     private void finishRun() {
         running = false;
-        for (Button b : buttons) b.setEnabled(true);
+        for (Button b : buttons) { b.setEnabled(true); b.setAlpha(1f); }
         String path = null;
         try {
             JSONObject root = new JSONObject();
             root.put("tool", "TsvBench");
-            root.put("version", 1);
+            root.put("version", FrameCollector.VERSION);
             root.put("label", label);
+            root.put("run_id", runId);
             SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US);
             root.put("time", iso.format(new Date(runStartMs)));
             root.put("time_ms", runStartMs);
@@ -230,9 +477,11 @@ public class MainActivity extends Activity {
             root.put("build", b);
             Display d = getDisplay();
             if (d != null) Stats.put(root, "refresh_hz", d.getRefreshRate());
+            root.put("density_dpi", getResources().getDisplayMetrics().densityDpi);
             root.put("warmup_ms", warmupMs);
             root.put("duration_ms", durationMs);
             root.put("orientation", orientation);
+            root.put("overlay", overlay);
             JSONArray arr = new JSONArray();
             for (JSONObject r : runResults) arr.put(r);
             root.put("scenes", arr);
@@ -240,7 +489,7 @@ public class MainActivity extends Activity {
             File dir = getExternalFilesDir(null);
             if (dir == null) dir = getFilesDir();
             SimpleDateFormat ts = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US);
-            File f = new File(dir, "results-" + ts.format(new Date(runStartMs)) + ".json");
+            File f = new File(dir, "results-" + ts.format(new Date(runStartMs)) + "-" + label + ".json");
             try (FileOutputStream out = new FileOutputStream(f)) {
                 out.write(root.toString(2).getBytes(StandardCharsets.UTF_8));
             }
@@ -248,14 +497,14 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             Log.e(Bench.TAG, "writing results failed", e);
         }
-        status.setText(buildInfo() + "\nlabel " + label + "\nsaved: " + path);
-        table.setText(formatTable(runResults));
-        Log.i(Bench.TAG, "DONE file=" + path);
+        status.setText("Done: " + label + (path != null ? "\nsaved " + path : "\nsaving failed"));
+        showResults(runResults);
+        Log.i(Bench.TAG, "DONE label=" + label + " run=" + runId + " file=" + path);
     }
 
     // ---- formatting ------------------------------------------------------------------
 
-    private static double num(JSONObject o, String path) {
+    static double num(JSONObject o, String path) {
         Object cur = o;
         for (String k : path.split("\\.")) {
             if (!(cur instanceof JSONObject)) return Double.NaN;
@@ -264,20 +513,28 @@ public class MainActivity extends Activity {
         return cur instanceof Number ? ((Number) cur).doubleValue() : Double.NaN;
     }
 
+    /** New-definition jank; v1 files' jank_pct meant something else and is ignored. */
+    static double jank(JSONObject r) {
+        return r.optInt("version", 1) >= 2 ? num(r, "jank_pct") : Double.NaN;
+    }
+
     /** One key=value line per scene, for scripts. */
-    static String logLine(JSONObject r) {
-        StringBuilder sb = new StringBuilder("RESULT scene=").append(r.optString("scene"));
+    static String logLine(String label, String runId, JSONObject r) {
+        StringBuilder sb = new StringBuilder("RESULT label=").append(label).append(" run=").append(runId)
+                .append(" scene=").append(r.optString("scene"));
         String[][] keys = {
-            {"frames", "frames"}, {"fps", "fps"},
-            {"p50", "total_ms.p50"}, {"p90", "total_ms.p90"}, {"p95", "total_ms.p95"},
-            {"p99", "total_ms.p99"}, {"max", "total_ms.max"},
-            {"jank_pct", "jank_pct"}, {"over33_pct", "over33_pct"},
-            {"over_deadline_pct", "over_deadline_pct"},
-            {"missed_vsyncs", "missed_vsyncs"}, {"frame_gaps_missed", "frame_gaps_missed_vsyncs"},
+            {"frames", "frames"}, {"fps", "fps"}, {"jank_pct", "jank_pct"},
+            {"gap_jank_pct", "gap_jank_pct"}, {"over_deadline_pct", "over_deadline_pct"},
+            {"missed_vsyncs", "missed_vsyncs"},
+            {"iv_p50", "frame_interval_ms.p50"}, {"iv_p90", "frame_interval_ms.p90"},
+            {"iv_p99", "frame_interval_ms.p99"}, {"iv_max", "frame_interval_ms.max"},
+            {"cpu_p50", "cpu_ms.p50"}, {"cpu_p90", "cpu_ms.p90"},
             {"gpu_p50", "gpu_ms.p50"}, {"gpu_p90", "gpu_ms.p90"}, {"gpu_p99", "gpu_ms.p99"},
-            {"draw_p50", "draw_ms.p50"}, {"sync_p50", "sync_ms.p50"},
-            {"raf_p50", "extra.raf.p50"}, {"raf_p90", "extra.raf.p90"}, {"raf_p99", "extra.raf.p99"},
-            {"raf_over16_pct", "extra.raf.over16_pct"}, {"raf_over33_pct", "extra.raf.over33_pct"},
+            {"latency_p50", "latency_ms.p50"}, {"latency_p99", "latency_ms.p99"},
+            {"main_missed_vsyncs", "choreographer.missed_vsyncs"},
+            {"raf_fps", "extra.raf.fps"}, {"raf_p50", "extra.raf.p50"}, {"raf_p90", "extra.raf.p90"},
+            {"raf_p99", "extra.raf.p99"}, {"raf_over25_pct", "extra.raf.over25_pct"},
+            {"raf_over33_pct", "extra.raf.over33_pct"},
             {"surface_a_fps", "extra.surface_a_fps"},
             {"video_rendered", "extra.rendered"}, {"video_dropped_late", "extra.dropped_late"},
             {"video_dropped_comp", "extra.dropped_compositor"}, {"video_fps", "extra.render_fps"},
@@ -286,47 +543,7 @@ public class MainActivity extends Activity {
             double v = num(r, k[1]);
             if (!Double.isNaN(v)) sb.append(' ').append(k[0]).append('=').append(Stats.f2(v));
         }
-        if (r.has("error")) sb.append(" error=\"").append(r.optString("error")).append('"');
-        return sb.toString();
-    }
-
-    static String formatTable(List<JSONObject> rs) {
-        StringBuilder sb = new StringBuilder();
-        sb.append(String.format(Locale.US, "%-7s %5s %5s %5s %5s %5s %6s %6s %5s %6s%n",
-                "scene", "fps", "p50", "p90", "p99", "max", "jank%", ">33%", "miss", "gpu50"));
-        for (JSONObject r : rs) {
-            sb.append(String.format(Locale.US, "%-7s %5s %5s %5s %5s %5s %6s %6s %5s %6s%n",
-                    r.optString("scene"),
-                    Stats.f1(num(r, "fps")), Stats.f1(num(r, "total_ms.p50")),
-                    Stats.f1(num(r, "total_ms.p90")), Stats.f1(num(r, "total_ms.p99")),
-                    Stats.f1(num(r, "total_ms.max")), Stats.f1(num(r, "jank_pct")),
-                    Stats.f1(num(r, "over33_pct")), fmtInt(num(r, "missed_vsyncs")),
-                    Stats.f1(num(r, "gpu_ms.p50"))));
-            JSONObject e = r.optJSONObject("extra");
-            if (e != null && e.has("raf")) {
-                sb.append(String.format(Locale.US,
-                        "        rAF fps %s p50 %s p90 %s p99 %s >16.7 %s%% >25 %s%% >33 %s%%%n",
-                        Stats.f1(num(e, "raf.fps")), Stats.f1(num(e, "raf.p50")),
-                        Stats.f1(num(e, "raf.p90")), Stats.f1(num(e, "raf.p99")),
-                        Stats.f1(num(e, "raf.over16_pct")), Stats.f1(num(e, "raf.over25_pct")),
-                        Stats.f1(num(e, "raf.over33_pct"))));
-            }
-            if (e != null && e.has("rendered")) {
-                sb.append(String.format(Locale.US,
-                        "        video %s fps, rendered %s, late-drop %s, comp-drop %s, dec %s%n",
-                        Stats.f1(num(e, "render_fps")), fmtInt(num(e, "rendered")),
-                        fmtInt(num(e, "dropped_late")), fmtInt(num(e, "dropped_compositor")),
-                        e.optString("decoder")));
-            }
-            if (e != null && e.has("surface_a_fps")) {
-                sb.append("        SurfaceView A ").append(Stats.f1(num(e, "surface_a_fps")))
-                        .append(" fps\n");
-            }
-            if (r.has("error")) sb.append("        error: ").append(r.optString("error")).append('\n');
-        }
-        sb.append("\nfps/p*/max = FrameMetrics total frame time (ms) of the scene window\n")
-                .append("jank% = frames > 16.7 ms, >33% = frames > 33.4 ms\n")
-                .append("miss = missed vsyncs (Choreographer gaps >= 1.5 refresh periods)\n");
+        if (r.has("error")) sb.append(" error=\"").append(r.optString("error").replace('"', '\'')).append('"');
         return sb.toString();
     }
 
@@ -335,6 +552,7 @@ public class MainActivity extends Activity {
     }
 
     private int dp(float v) {
-        return Math.round(v * getResources().getDisplayMetrics().density);
+        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
+                getResources().getDisplayMetrics()));
     }
 }
