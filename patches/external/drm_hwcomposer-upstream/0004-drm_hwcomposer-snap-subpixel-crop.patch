@@ -1,41 +1,44 @@
-From 726e305b05c99e138bab92a8388e701ac2282b92 Mon Sep 17 00:00:00 2001
+From 2a9359dd7a26419437e81be923ff33d1d4b3c47f Mon Sep 17 00:00:00 2001
 From: druby-luke <11366524+druby-luke@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 18:13:26 +0100
-Subject: [PATCH] hwc: optionally snap sub-pixel source crops to whole pixels
+Subject: [PATCH] hwc: optionally snap sub-pixel layer geometry to whole pixels
 
-Layers that move with fractional positions or are clipped at the display
-edge get source crops such as 640.4x1024 at offset 0.6 for a 641x1024
-destination. RequireScalingOrPhasing() treats that as scaling, so on a
-KMS driver without a scaler (msm8953 DPU) the layer is client composited
-in just those frames and the composition plan alternates between frames.
-On a ThinkSmart View this starved the producers of moving SurfaceViews
-(60 -> 37 fps).
+Layers that move with fractional positions get a display frame rounded
+outwards by SurfaceFlinger (a 640 px wide SurfaceView at x = 38.6 gets a
+641 px wide display frame) or a fractional source crop.
+RequireScalingOrPhasing() treats that as scaling, so on a KMS driver
+without a scaler (msm8953 DPU) the layer is client composited in just
+those frames, test commits fail with -ENODEV, and the composition plan
+alternates between frames. On a ThinkSmart View this starved the
+producers of moving SurfaceViews (60 -> 37 fps).
 
-With vendor.hwc.drm.snap_subpixel_crop=1, a source crop within one pixel
-of the destination size is rounded to whole pixels of exactly the
-destination size, staying inside the original crop where possible. The
-error is at most one pixel of position on moving content. Default off.
+With vendor.hwc.drm.snap_subpixel_crop=1, if source and destination
+differ by at most one pixel, both use the smaller size, with a
+whole-pixel source offset inside the original crop. The error is at most
+one pixel at the layer's edge. Default off.
 ---
- hwc/HwcLayer.cpp     | 48 ++++++++++++++++++++++++++++++++++++++++++++
+ hwc/HwcLayer.cpp     | 61 ++++++++++++++++++++++++++++++++++++++++++++
  hwc/HwcLayer.h       |  1 +
- utils/properties.cpp |  6 ++++++
+ utils/properties.cpp |  6 +++++
  utils/properties.h   |  1 +
- 4 files changed, 56 insertions(+)
+ 4 files changed, 69 insertions(+)
 
 diff --git a/hwc/HwcLayer.cpp b/hwc/HwcLayer.cpp
-index 459b0af..384f165 100644
+index 459b0af..14e971a 100644
 --- a/hwc/HwcLayer.cpp
 +++ b/hwc/HwcLayer.cpp
-@@ -16,6 +16,8 @@
+@@ -16,7 +16,10 @@
  
  #include "HwcLayer.h"
  
 +#include <algorithm>
 +#include <cmath>
  #include <cstdint>
++#include <utility>
  
  #include "bufferinfo/BufferInfo.h"
-@@ -24,6 +26,7 @@
+ #include "compositor/DisplayInfo.h"
+@@ -24,6 +27,7 @@
  #include "compositor/LayerData.h"
  #include "drm/DrmDevice.h"
  #include "utils/log.h"
@@ -43,7 +46,7 @@ index 459b0af..384f165 100644
  
  namespace android::drm_hwcomposer {
  
-@@ -82,11 +85,56 @@ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
+@@ -82,11 +86,68 @@ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
      brightness_ = layer_properties.brightness;
    }
  
@@ -58,43 +61,55 @@ index 459b0af..384f165 100644
    }
  }
  
-+// Layers that move with fractional positions or are clipped by the display
-+// edge get source crops like 640.4 x 1024 at offset 0.6 for a 641 x 1024
-+// destination. That counts as scaling/phasing, which a KMS driver without a
-+// scaler cannot do, so the layer falls back to client composition for just
-+// those frames and the plan alternates. If source and destination differ by
-+// at most one pixel, round the crop to whole pixels of the destination size,
-+// staying inside the original crop where possible.
++// Layers that move with fractional positions get a display frame rounded
++// outwards by SurfaceFlinger (e.g. a 640 px wide buffer at x = 38.6 becomes
++// a 641 px wide display frame) or a fractional source crop. That counts as
++// scaling/phasing, which a KMS driver without a scaler cannot do, so the
++// layer is client composited in just those frames and the composition plan
++// alternates. If source and destination differ by at most one pixel, use the
++// smaller of the two sizes for both, with a whole-pixel source offset inside
++// the original crop. The error is at most one pixel at the layer's edge.
 +void HwcLayer::SnapSubpixelCrop() {
 +  auto& src_opt = layer_data_.pi.source_crop.f_rect;
-+  const auto& dst_opt = layer_data_.pi.display_frame.i_rect;
++  auto& dst_opt = layer_data_.pi.display_frame.i_rect;
 +  if (!src_opt || !dst_opt) {
 +    return;
 +  }
 +  auto& src = *src_opt;
-+  const auto& dst = *dst_opt;
++  auto& dst = *dst_opt;
 +  const bool rot = layer_data_.pi.transform.rotate90;
-+  const float want_w = static_cast<float>(rot ? dst.Height() : dst.Width());
-+  const float want_h = static_cast<float>(rot ? dst.Width() : dst.Height());
-+  if (want_w <= 0 || want_h <= 0 ||
-+      std::fabs(src.Width() - want_w) > 1.0F ||
-+      std::fabs(src.Height() - want_h) > 1.0F) {
++  // Destination extent along the source's x and y axes.
++  const int32_t dst_x = rot ? dst.Height() : dst.Width();
++  const int32_t dst_y = rot ? dst.Width() : dst.Height();
++  if (dst_x <= 0 || dst_y <= 0 ||
++      std::fabs(src.Width() - static_cast<float>(dst_x)) > 1.0F ||
++      std::fabs(src.Height() - static_cast<float>(dst_y)) > 1.0F) {
 +    return;
 +  }
-+  auto snap = [](float lo, float hi, float want) {
-+    float new_lo = std::round(lo);
-+    const float limit = std::ceil(hi);
-+    if (new_lo + want > limit) {
-+      new_lo = limit - want;
-+    }
-+    return std::max(new_lo, 0.0F);
++  // Largest whole-pixel span inside [lo, hi] that is not larger than |dst_len|.
++  auto snap = [](float lo, float hi, int32_t dst_len) {
++    const float first = std::ceil(lo - 0.5F);  // round, but stay >= lo - 0.5
++    const float last = std::floor(hi + 0.5F);
++    const auto len = static_cast<int32_t>(
++        std::min(static_cast<float>(dst_len), std::max(last - first, 0.0F)));
++    return std::make_pair(std::max(first, 0.0F), len);
 +  };
-+  const float left = snap(src.left, src.right, want_w);
-+  const float top = snap(src.top, src.bottom, want_h);
-+  src = {.left = left,
-+         .top = top,
-+         .right = left + want_w,
-+         .bottom = top + want_h};
++  const auto [sx, len_x] = snap(src.left, src.right, dst_x);
++  const auto [sy, len_y] = snap(src.top, src.bottom, dst_y);
++  if (len_x <= 0 || len_y <= 0) {
++    return;
++  }
++  src = {.left = sx,
++         .top = sy,
++         .right = sx + static_cast<float>(len_x),
++         .bottom = sy + static_cast<float>(len_y)};
++  if (rot) {
++    dst.right = dst.left + len_y;
++    dst.bottom = dst.top + len_x;
++  } else {
++    dst.right = dst.left + len_x;
++    dst.bottom = dst.top + len_y;
++  }
 +}
 +
  void HwcLayer::PopulateLayerData() {
