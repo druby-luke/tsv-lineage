@@ -14,7 +14,7 @@ s2idle, so the vendor tsv-buttons daemon can turn them into a power key
 +			wakeup-source;
  		};
  
- 		mic-mute-swtich {
+ 		mic-mute-switch {
 @@ -61,6 +62,7 @@
  			gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
  			linux,input-type = <EV_SW>;
