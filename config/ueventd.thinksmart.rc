@@ -3,3 +3,7 @@
 
 # Keep device-node publication responsive during parallel APEX activation.
 parallel_ueventd_main_loop enabled
+
+# Cold boot spent ~8.2 s in a single-threaded restorecon of /sys (measured with phase timers),
+# and second-stage init waits for it. Relabel /sys in the uevent handler threads instead.
+parallel_restorecon enabled
