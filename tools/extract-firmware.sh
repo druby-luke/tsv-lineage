@@ -38,6 +38,13 @@ manifests=("$root"/config/firmware-*.sha256)
 }
 # All manifests describe the same required paths.
 inventory=${manifests[0]}
+speaker_rca=qcom/msm8953/lenovo/cd-18781y/tas5782mRCA1.bin
+speaker_regpairs=tas5728m_dsp_lenovo_cd-18781y.bin
+speaker_sha=$(awk -v name="$speaker_rca" '$2 == name { print $1; exit }' "$inventory")
+if [[ ! $speaker_sha =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Missing or invalid calibrated speaker RCA checksum: $inventory" >&2
+    exit 1
+fi
 [[ ! -e "$output" && ! -L "$output" ]] || {
     echo "Output exists; refusing to replace firmware: $output" >&2
     exit 1
@@ -48,18 +55,36 @@ output="$parent/$(basename -- "$output")"
 work=$(mktemp -d "$parent/.tsv-firmware.XXXXXX")
 trap 'if [[ -d "$work" ]]; then rm -r -- "$work"; fi' EXIT
 
+read_vendor() {
+    local source=$1 destination=$2
+    mkdir -p "$(dirname -- "$destination")" &&
+        debugfs -R "cat $source" "$vendor" > "$destination" &&
+        [[ -s "$destination" ]]
+}
+
 dump_vendor() {
     local source=$1 destination=$2
-    mkdir -p "$(dirname -- "$destination")"
-    debugfs -R "cat $source" "$vendor" > "$destination"
-    [[ -s "$destination" ]] || {
+    if ! read_vendor "$source" "$destination"; then
         echo "Missing vendor firmware: $source" >&2
         exit 1
-    }
+    fi
 }
+
+build_speaker_rca() {
+    mkdir -p "$(dirname -- "$work/$speaker_rca")"
+    python3 "$root/tools/tas5782m-rca.py" build "$1" "$work/$speaker_rca"
+}
+
 if [[ "$mode" == --android-vendor ]]; then
     while read -r _checksum name; do
-        dump_vendor "/firmware/$name" "$work/$name"
+        if [[ $name != "$speaker_rca" ]]; then
+            dump_vendor "/firmware/$name" "$work/$name"
+        elif ! read_vendor "/firmware/$name" "$work/$name"; then
+            echo "Converting speaker DSP tuning from an older vendor image."
+            dump_vendor "/firmware/$speaker_regpairs" "$work/.speaker-regpairs"
+            build_speaker_rca "$work/.speaker-regpairs"
+            rm -- "$work/.speaker-regpairs"
+        fi
     done < "$inventory"
 else
     while read -r source name; do
@@ -82,7 +107,7 @@ else
         --output="$wifi/firmware-sdio-5.bin"
     rm -- "$work/.wifi-raw/otp30.bin" "$work/.wifi-raw/qwlan30.bin"
     rmdir "$work/.wifi-raw"
-    cp "$speaker" "$work/tas5728m_dsp_lenovo_cd-18781y.bin"
+    build_speaker_rca "$speaker"
 fi
 while read -r _checksum name; do
     [[ -s "$work/$name" ]] || {
@@ -90,6 +115,12 @@ while read -r _checksum name; do
         exit 1
     }
 done < "$inventory"
+
+if ! (cd "$work" && printf '%s  %s\n' "$speaker_sha" "$speaker_rca" |
+        sha256sum --status --check); then
+    echo "Speaker RCA does not match the calibrated ThinkSmart firmware: $speaker_rca" >&2
+    exit 1
+fi
 
 matched_manifest=
 for manifest in "${manifests[@]}"; do

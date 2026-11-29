@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Sat, 28 Nov 2026 20:04:31 -0800
+Subject: [PATCH] ASoC: dt-bindings: tas5782m: require calibrated firmware and mute
+
+The TAS5782M uses a board-specific RCA profile and may write an internal
+unmute during DSP initialization. Describe the external mute line that
+keeps the speaker off until the calibration is applied.
+
+Source: https://git.kaechele.ca/felix/linux-sound-asoc/commit/85eb17a05b912719d8f2f19d6d2ba9bbd8bbc4a2
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+
+
+---
+diff --git a/Documentation/devicetree/bindings/sound/ti,tas2781.yaml b/Documentation/devicetree/bindings/sound/ti,tas2781.yaml
+index eadfb96..0335f75 100644
+--- a/Documentation/devicetree/bindings/sound/ti,tas2781.yaml
++++ b/Documentation/devicetree/bindings/sound/ti,tas2781.yaml
+@@ -157,6 +157,10 @@ properties:
+   reset-gpios:
+     maxItems: 1
+ 
++  mute-gpios:
++    maxItems: 1
++    description: Hardware mute held asserted until the TAS5782M DSP is configured.
++
+   pvdd-supply:
+     description: Power supply of the amplifier output stage.
+ 
+@@ -179,6 +183,18 @@ required:
+ 
+ allOf:
+   - $ref: dai-common.yaml#
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: ti,tas5782m
++    then:
++      required:
++        - mute-gpios
++        - firmware-name
++    else:
++      properties:
++        mute-gpios: false
+   - if:
+       properties:
+         compatible:

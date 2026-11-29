@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Kaechele <felix@kaechele.ca>
+Date: Sat, 14 Nov 2026 21:18:40 +0000
+Subject: [PATCH] ASoC: dt-bindings: ti,tas2781: add TAS5782M
+
+The TAS5782M is a 30 W stereo digital input Class-D amplifier with an
+integrated DAC and a programmable audio DSP. It uses the same book and
+page register layout as the other devices handled by the tas2781
+driver and is configured entirely through the RCA firmware profile.
+
+Its I2C address is selected by the ADR0/ADR1 pins in the range
+0x48-0x4b.
+
+Also document the optional pvdd-supply for the output stage supply,
+which on some boards is a switchable regulator.
+
+Signed-off-by: Felix Kaechele <felix@kaechele.ca>
+Source: https://git.kaechele.ca/felix/linux-sound-asoc/commit/85eb17a05b912719d8f2f19d6d2ba9bbd8bbc4a2
+Reference: https://github.com/isilweo/linux/commit/ed3e86492c02cae8edb3016fbedc379c47596b8a
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+
+
+---
+diff --git a/Documentation/devicetree/bindings/sound/ti,tas2781.yaml b/Documentation/devicetree/bindings/sound/ti,tas2781.yaml
+index 6376aa0ba939..9310def6d291 100644
+--- a/Documentation/devicetree/bindings/sound/ti,tas2781.yaml
++++ b/Documentation/devicetree/bindings/sound/ti,tas2781.yaml
+@@ -24,6 +24,8 @@ description: |
+   Instruments Smart Amp speaker protection algorithm. The
+   integrated speaker voltage and current sense provides for real time
+   monitoring of loudspeaker behavior.
++  The TAS5782M is a stereo, digital input Class-D audio amplifier with
++  an integrated DAC and a programmable audio DSP.
+   The TAS5802/TAS5815/TAS5822/TAS5825/TAS5827/TAS5828 is a stereo,
+   digital input Class-D audio amplifier optimized for efficiently driving
+   high peak power into small loudspeakers. An integrated on-chip DSP
+@@ -36,6 +38,7 @@ description: |
+     https://www.ti.com/lit/gpn/tas2572
+     https://www.ti.com/lit/gpn/tas2574
+     https://www.ti.com/lit/gpn/tas2781
++    https://www.ti.com/lit/gpn/tas5782m
+     https://www.ti.com/lit/gpn/tas5806m
+     https://www.ti.com/lit/gpn/tas5806md
+     https://www.ti.com/lit/gpn/tas5815
+@@ -81,6 +84,9 @@ properties:
+       Protection and Audio Processing, 16/20/24/32bit stereo I2S or
+       multichannel TDM.
+ 
++      ti,tas5782m: 30-W Stereo, Digital Input Class-D Audio Amplifier with
++      96-kHz Processing.
++
+       ti,tas5802: 22-W, Inductor-Less, Digital Input, Closed-Loop Class-D
+       Audio Amplifier with 96-Khz Extended Processing and Low Idle Power
+       Dissipation.
+@@ -126,6 +132,7 @@ properties:
+               - ti,tas2572
+               - ti,tas2573
+               - ti,tas2574
++              - ti,tas5782m
+               - ti,tas5802
+               - ti,tas5806m
+               - ti,tas5806md
+@@ -150,6 +157,9 @@ properties:
+   reset-gpios:
+     maxItems: 1
+ 
++  pvdd-supply:
++    description: Power supply of the amplifier output stage.
++
+   interrupts:
+     maxItems: 1
+ 
+@@ -173,6 +183,7 @@ allOf:
+               - ti,tas2320
+               - ti,tas2568
+               - ti,tas2574
++              - ti,tas5782m
+     then:
+       properties:
+         reg:

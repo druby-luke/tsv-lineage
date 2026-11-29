@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Kaechele <felix@kaechele.ca>
+Date: Sat, 14 Nov 2026 23:29:40 +0000
+Subject: [PATCH] ASoC: dt-bindings: ti,tas2781: add firmware-name
+
+The RCA firmware file name is derived from the sound-name-prefix and
+the device name, for example "Speaker Amp-tas5782mRCA1.bin". For
+devices like the TAS5782M, whose RCA file carries a board specific DSP
+configuration, that name is too generic to identify the file.
+
+Allow a board to name its RCA file with the standard firmware-name
+property.
+
+Signed-off-by: Felix Kaechele <felix@kaechele.ca>
+Source: https://git.kaechele.ca/felix/linux-sound-asoc/commit/210e9a7c2a024558aac472ab4c73659d7d5a4ec1
+Reference: https://github.com/isilweo/linux/commit/de01481311a8eaa36956b06d8e17fad12079de80
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+
+
+---
+diff --git a/Documentation/devicetree/bindings/sound/ti,tas2781.yaml b/Documentation/devicetree/bindings/sound/ti,tas2781.yaml
+index 9310def6d291..eadfb96876d4 100644
+--- a/Documentation/devicetree/bindings/sound/ti,tas2781.yaml
++++ b/Documentation/devicetree/bindings/sound/ti,tas2781.yaml
+@@ -160,6 +160,13 @@ properties:
+   pvdd-supply:
+     description: Power supply of the amplifier output stage.
+ 
++  firmware-name:
++    maxItems: 1
++    description:
++      Name of the RCA firmware file holding the device configuration
++      profiles, for boards that need a board specific file. If absent,
++      the name is derived from sound-name-prefix and the device name.
++
+   interrupts:
+     maxItems: 1
+ 

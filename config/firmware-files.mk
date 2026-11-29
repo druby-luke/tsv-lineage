@@ -21,7 +21,7 @@ PRODUCT_COPY_FILES += \
     $(DEVICE_PATH)/firmware/qca/rampatch_00150100.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/qca/rampatch_00150100.bin \
     $(DEVICE_PATH)/firmware/qcom/msm8953/lenovo/cd-18781y/a506_zap.b02:$(TARGET_COPY_OUT_VENDOR)/firmware/qcom/msm8953/lenovo/cd-18781y/a506_zap.b02 \
     $(DEVICE_PATH)/firmware/qcom/msm8953/lenovo/cd-18781y/a506_zap.mdt:$(TARGET_COPY_OUT_VENDOR)/firmware/qcom/msm8953/lenovo/cd-18781y/a506_zap.mdt \
-    $(DEVICE_PATH)/firmware/tas5728m_dsp_lenovo_cd-18781y.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/tas5728m_dsp_lenovo_cd-18781y.bin \
+    $(DEVICE_PATH)/firmware/qcom/msm8953/lenovo/cd-18781y/tas5782mRCA1.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/qcom/msm8953/lenovo/cd-18781y/tas5782mRCA1.bin \
     $(DEVICE_PATH)/firmware/venus.b00:$(TARGET_COPY_OUT_VENDOR)/firmware/venus.b00 \
     $(DEVICE_PATH)/firmware/venus.b01:$(TARGET_COPY_OUT_VENDOR)/firmware/venus.b01 \
     $(DEVICE_PATH)/firmware/venus.b02:$(TARGET_COPY_OUT_VENDOR)/firmware/venus.b02 \

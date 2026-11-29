@@ -56,7 +56,7 @@ bash "$DEVICE/tools/apply-patches.sh" "$PWD"
 ```
 
 Apply queues **once to clean projects**. Patches run in numbered filename order
-within each project, starting at `0001`; there are no `series` files. The helper
+within each project; there are no `series` files. The helper
 leaves uncommitted changes and stops on errors without resetting sources.
 
 Scripts and patches require LF line endings; `.gitattributes` enforces this
@@ -75,12 +75,16 @@ for new checkouts.
 
 Recorded checksum sets are listed in [`config/firmware-*.sha256`](config/).
 Use modem and vendor files from the same stock release and the separately
-sourced community speaker tuning file. The helper requires a complete
-checksum match and refuses an existing output directory.
+sourced community speaker tuning file. The helper converts the stock register
+pairs to `qcom/msm8953/lenovo/cd-18781y/tas5782mRCA1.bin` for `tas2781` and
+verifies the calibrated output. Use this converter rather than a prebuilt RCA:
+the generated profiles keep the amp soft-muted until the playback DAI starts.
+It requires a complete checksum match and refuses an existing output directory.
 
 For another stock version, put `--allow-unknown` before `--stock` or
 `--android-vendor` to bypass known-set checksums with a warning. Missing or empty
-files still fail; this override does not establish compatibility.
+files still fail, and the calibrated speaker RCA checksum cannot be bypassed.
+This override does not establish compatibility.
 Keep firmware private; redistribution permission is not assumed.
 
 With Docker, keep inputs in this checkout's `private/` directory, mounted at
@@ -114,7 +118,9 @@ bash "$DEVICE/tools/extract-firmware.sh" --stock \
 ### Read firmware with root ADB
 
 Alternatively, for a device already running this port, read its vendor partition
-on the host. This requires root ADB and a read-only `/vendor` mount:
+on the host. The helper uses the calibrated RCA if present or converts the raw
+speaker tuning from an older vendor image. This requires root ADB and a
+read-only `/vendor` mount:
 
 ```sh
 mkdir -p private

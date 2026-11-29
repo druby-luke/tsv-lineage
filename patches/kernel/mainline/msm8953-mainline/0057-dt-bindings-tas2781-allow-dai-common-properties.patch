@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Kaechele <felix@kaechele.ca>
+Date: Sat, 14 Nov 2026 21:18:32 +0000
+Subject: [PATCH] ASoC: dt-bindings: ti,tas2781: allow properties from
+ dai-common
+
+The binding references dai-common.yaml but uses "additionalProperties:
+false", which rejects the properties defined there, such as
+sound-name-prefix, even though the driver uses it to name its controls
+and firmware files. Use "unevaluatedProperties: false" instead.
+
+Signed-off-by: Felix Kaechele <felix@kaechele.ca>
+Source: https://git.kaechele.ca/felix/linux-sound-asoc/commit/bcfc7a0b91f0961d669be7d349a5e7678736c314
+Reference: https://github.com/isilweo/linux/commit/ad680eb9da6a036f5f121b491f11dde0bd9d5dbb
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+
+
+---
+diff --git a/Documentation/devicetree/bindings/sound/ti,tas2781.yaml b/Documentation/devicetree/bindings/sound/ti,tas2781.yaml
+index aa5a317b5a36..6376aa0ba939 100644
+--- a/Documentation/devicetree/bindings/sound/ti,tas2781.yaml
++++ b/Documentation/devicetree/bindings/sound/ti,tas2781.yaml
+@@ -282,7 +282,7 @@ allOf:
+             minimum: 0x60
+             maximum: 0x65
+ 
+-additionalProperties: false
++unevaluatedProperties: false
+ 
+ examples:
+   - |

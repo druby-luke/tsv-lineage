@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isilweo <isilweo@gmail.com>
+Date: Sat, 28 Nov 2026 09:30:53 +0100
+Subject: [PATCH] arm64: dts: qcom: apq8053-lenovo-cd-18781y: drive the speaker
+ amp with tas2781
+
+Describe the TAS5782M with the tas2781 binding and load the board's
+calibrated RCA profile. Hold MUTE during setup and hold PDN asserted
+until the 20 V output-stage supply has settled. GPIO 44 is inverted
+on the board; the amplifier runs when this GPIO is driven low.
+
+Route speaker audio over I2S without a dependency on the WCD headphone
+path. Leave the digital microphone routes unchanged.
+
+Assisted-by: Claude:claude-opus-5-5
+Source: https://github.com/isilweo/linux/commit/b5e95424b68e21da8ad969791ace000b01122a6e
+Reference: https://git.kaechele.ca/felix/linux-sound-asoc/commit/85eb17a05b912719d8f2f19d6d2ba9bbd8bbc4a2
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+
+
+---
+diff --git a/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts b/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
+index 470c39b..443345b 100644
+--- a/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
++++ b/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
+@@ -144,6 +144,7 @@
+ 
+ 		gpio = <&tlmm 68 GPIO_ACTIVE_HIGH>;
+ 		enable-active-high;
++		startup-delay-us = <100000>;
+ 	};
+ 
+ 	vph_pwr: vph-pwr-regulator {
+@@ -248,18 +249,26 @@
+ &i2c_1 {
+ 	status = "okay";
+ 
+-	speaker_amp: tas5782m@49 {
+-		compatible = "ti,tas5782m";
++	speaker_amp: audio-codec@49 {
++		compatible = "ti,tas5782m", "ti,tas2781";
+ 		reg = <0x49>;
+ 
+-		pdn-gpios = <&tlmm 44 GPIO_ACTIVE_LOW>;
+-		/* The next two GPIOs are connected but unused by the driver */
+-		mute-gpio = <&tlmm 0 GPIO_ACTIVE_HIGH>;
+-		fault-gpio = <&tlmm 45 GPIO_ACTIVE_HIGH>;
++		/*
++		 * GPIO 44 controls PDN#, inverted on the board: the amplifier
++		 * runs while the GPIO is low. The tas2781 driver sets "reset"
++		 * to 1 to run it.
++		 */
++		reset-gpios = <&tlmm 44 GPIO_ACTIVE_LOW>;
++		mute-gpios = <&tlmm 0 GPIO_ACTIVE_HIGH>;
+ 		pvdd-supply = <&speaker_amp_pvdd>;
+ 
++		/*
++		 * Calibrated DSP configuration with the speaker excursion and
++		 * thermal limits, converted from the vendor register list.
++		 */
++		firmware-name = "qcom/msm8953/lenovo/cd-18781y/tas5782mRCA1.bin";
++
+ 		sound-name-prefix = "Speaker Amp";
+-		ti,dsp-config-name = "lenovo_cd-18781y";
+ 		#sound-dai-cells = <0>;
+ 	};
+ };
+@@ -371,7 +380,6 @@
+ 
+ 	audio-routing =
+ 		"Speaker", "Speaker Amp OUT",
+-		"Speaker Amp DAC IN", "HPH_R",
+ 		"DMIC1", "MIC BIAS Internal1",
+ 		"DMIC1", "Digital Mic1",
+ 		"DMIC2", "MIC BIAS Internal1",
