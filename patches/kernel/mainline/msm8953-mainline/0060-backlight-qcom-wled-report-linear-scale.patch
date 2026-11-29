@@ -1,0 +1,26 @@
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Subject: [PATCH] backlight: qcom-wled: report a linear brightness scale
+
+The WLED brightness register sets the sink current of the LED strings, so
+light output is proportional to the value. Without a scale the backlight
+reports "unknown", and userspace that has to pick a mapping assumes a
+non-linear (perceptual) input: drm_hwcomposer then applies an HLG OETF to
+Android's linear brightness, so 11 % requested light became 57 % current
+and the lowest setting about 39 %, leaving adaptive brightness almost no
+range in a dim room.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/video/backlight/qcom-wled.c b/drivers/video/backlight/qcom-wled.c
+index 05610136d..6c40ce200 100644
+--- a/drivers/video/backlight/qcom-wled.c
++++ b/drivers/video/backlight/qcom-wled.c
+@@ -1754,6 +1754,8 @@ static int wled_probe(struct platform_device *pdev)
+ 
+ 	memset(&props, 0, sizeof(struct backlight_properties));
+ 	props.type = BACKLIGHT_RAW;
++	/* the brightness value sets the LED sink current, i.e. light output */
++	props.scale = BACKLIGHT_SCALE_LINEAR;
+ 	props.brightness = val;
+ 	props.max_brightness = wled->max_brightness;
+ 	bl = devm_backlight_device_register(&pdev->dev, wled->name,
