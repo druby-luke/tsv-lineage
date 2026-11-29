@@ -1,0 +1,60 @@
+From ad6e1ac1782c755cdeff57cf2631981c8adf9300 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:21:02 +0100
+Subject: [PATCH 21/21] egl/android: optional cap on EGLConfig sample count
+ (MESA_EGL_MAX_SAMPLES)
+
+Adreno 5xx has no EXT_multisampled_render_to_texture, so a multisampled
+window surface costs a full MSAA render and resolve every frame. Flutter
+Impeller asks for a 4x config and only falls back to one sample when no
+such config exists, which makes it about twice as slow as Skia on an
+Adreno 506. MESA_EGL_MAX_SAMPLES (on Android the property
+debug.mesa.egl.max.samples or vendor.mesa.egl.max.samples) leaves out
+configs with more samples. Unset, every config is offered as before.
+
+Assisted-by: LLM
+---
+ src/egl/drivers/dri2/platform_android.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/egl/drivers/dri2/platform_android.c b/src/egl/drivers/dri2/platform_android.c
+index f80484f..e689d45 100644
+--- a/src/egl/drivers/dri2/platform_android.c
++++ b/src/egl/drivers/dri2/platform_android.c
+@@ -42,6 +42,7 @@
+ #include "util/compiler.h"
+ #include "util/libsync.h"
+ #include "util/os_file.h"
++#include "util/u_debug.h"
+ 
+ #include "main/glconfig.h"
+ #include "egl_dri2.h"
+@@ -815,6 +816,15 @@ droid_add_configs_for_visuals(_EGLDisplay *disp)
+     * (chadversary) testing on Android Nougat, this was good enough to pacify
+     * the buggy clients.
+     */
++   /* MESA_EGL_MAX_SAMPLES (Android property debug.mesa.egl.max.samples or
++    * vendor.mesa.egl.max.samples): leave out configs with more samples. GPUs
++    * without EXT_multisampled_render_to_texture (Adreno 5xx) pay a full MSAA
++    * render plus resolve for a multisampled window, and some clients (Flutter
++    * Impeller) take a 4x config whenever one is offered, falling back to one
++    * sample only when none is. Unset: all configs, as before.
++    */
++   const int max_samples = (int) debug_get_num_option("MESA_EGL_MAX_SAMPLES", -1);
++
+    bool has_rgba = false;
+    for (int i = 0; i < ARRAY_SIZE(visuals); i++) {
+       /* Only enable BGRA configs when RGBA is not available. BGRA configs are
+@@ -834,6 +844,9 @@ droid_add_configs_for_visuals(_EGLDisplay *disp)
+          if (linear_format != visuals[i].pipe_format)
+             continue;
+ 
++         if (max_samples >= 0 && gl_config->samples > max_samples)
++            continue;
++
+          const EGLint surface_type = EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
+          const EGLint config_attrs[] = {
+             EGL_NATIVE_VISUAL_ID,
+-- 
+2.56.1
+
