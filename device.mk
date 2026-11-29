@@ -88,8 +88,14 @@ PRODUCT_SOONG_NAMESPACES += \
     $(DEVICE_PATH) \
     kernel/mainline/configs
 
+# ro.kiosk_satellite.legacy_renderer=1: Kiosk Satellite (from the release after 2026.11.37,
+# jxlarrea/kiosk-satellite#1646) starts on its Legacy renderer (Skia) + Legacy WebView renderer,
+# once per install; both stay switchable in its settings. Measured smoothest here (settings scroll
+# 3-6 late frames vs Impeller 8-11; blur/layers 37 vs 14.5 fps). Readable by apps through
+# sepolicy/private/property_contexts (build_prop).
 PRODUCT_SYSTEM_PROPERTIES += \
     debug.renderengine.backend=skiagl \
+    ro.kiosk_satellite.legacy_renderer=1 \
     ro.sf.lcd_density=160 \
     persist.sys.zram_enabled=1 \
     sys.use_memfd=true
