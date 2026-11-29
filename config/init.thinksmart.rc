@@ -18,6 +18,10 @@ on property:persist.sys.zram_enabled=1
     swapon_all /vendor/etc/fstab.thinksmart
 
 on fs
+    # BFQ so the blkio background group / ioprio from the task profiles take effect (report F4);
+    # slice_idle 0: no idling between requests, as usual for flash storage.
+    write /sys/block/mmcblk0/queue/scheduler bfq
+    write /sys/block/mmcblk0/queue/iosched/slice_idle 0
     mount_all /vendor/etc/fstab.thinksmart --early
 
 on late-fs
