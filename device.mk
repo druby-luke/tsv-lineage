@@ -94,11 +94,17 @@ PRODUCT_SYSTEM_PROPERTIES += \
     persist.sys.zram_enabled=1 \
     sys.use_memfd=true
 
+# vendor.mesa.egl.max.samples=0 (Mesa patch 0021): no multisampled EGLConfigs. The Adreno 506 has
+# no EXT_multisampled_render_to_texture, so a 4x MSAA window costs a full MSAA render + resolve
+# per frame; Flutter Impeller takes such a config whenever offered (twice as slow as Skia, list
+# scroll 34 -> 58 fps with the cap). Nothing in the platform asks for MSAA configs. To compare:
+# setprop debug.mesa.egl.max.samples 4 (debug. wins over vendor.), restart the app.
 PRODUCT_VENDOR_PROPERTIES += \
     ro.hardware.camera=libcamera \
     ro.surface_flinger.supports_background_blur=0 \
     ro.vendor.qcom.soc.enable_modem_services=0 \
     vendor.hwc.drm.ctm=DRM_OR_IGNORE \
+    vendor.mesa.egl.max.samples=0 \
     vendor.hwc.drm.scale_with_gpu=1 \
     vendor.hwc.drm.snap_subpixel_crop=1 \
     vendor.powerhal.disp.idle_support=0 \
