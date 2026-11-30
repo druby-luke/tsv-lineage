@@ -52,6 +52,11 @@ PRODUCT_PACKAGES += \
 # Keep IPowerStats when replacing the APEX that bundled it with example IPower.
 PRODUCT_PACKAGES += android.hardware.power.stats-service.example
 
+# The mainline Bluetooth HAL recipe declares only classic Bluetooth. The
+# controller (Bluetooth 4.2) supports LE, and apps check this feature before
+# scanning.
+PRODUCT_PACKAGES += android.hardware.bluetooth_le.prebuilt.xml
+
 # The common libcamera recipe also declares unqualified FULL and RAW features.
 PRODUCT_PACKAGES += \
     com.android.hardware.camera.libcamera \
