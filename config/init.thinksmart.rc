@@ -31,6 +31,10 @@ on post-fs-data
     write /sys/devices/platform/i2c-sensors/i2c-0/0-0051/iio:device0/in_proximity_oversampling_ratio 2
     write /sys/devices/platform/i2c-sensors/i2c-0/0-0051/iio:device0/in_proximity_integration_time 0.000768
 
+# Reduce frequency churn on the shared CPU policy without pinning its clock.
+on property:sys.boot_completed=1
+    write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 20000
+
 # Adreno 506: use Mesa GMEM tiling instead of the qcom-common "sysmem" quirk.
 # Measured on CD-18781Y (2026-11-15): launcher jank 48% -> 16%, Settings p50 19 -> 12 ms, no visible artifacts.
 on property:init.svc.vendor.msm_drm_quirks=stopped
