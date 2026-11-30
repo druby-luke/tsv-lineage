@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ben Widawsky <bwidawsk@google.com>
+Date: Thu, 3 Sep 2026 20:58:23 -0700
+Subject: [PATCH 6/7] BACKPORT: hwc: Only linearize CTM with color pipeline
+
+KMS color pipeline operates in linear space: degamma, CTM, gamma.
+Android framework supplies color transform matrices in non-linear gamma
+space. ToLinearCtm() exists so CLIENT and DEVICE composition can behave
+in the same way.
+
+However, on backends without a hardware degamma stage (SDM), pixel data
+enters the color transform block in non-linear space, causing a
+linearized CTM to over-attenuate colors.
+
+HwcDisplay already tracks whether a hardware color pipeline is enabled
+via UseColorPipeline(). It's therefore easy to limit ToLinearCtm() when
+know the  degamma stage is present.
+
+(cherry picked from commit 140d57dbf133adde3f0d8e0c92a5c346ca5cafab)
+Change-Id: I09091b5bd8efe18084d86261ce9875638f110147
+[backported from drm-hwcomposer 7924aad to LineageOS lineage-24.0 30e7b37:
+ context differs (TransformHasOffsetValue), change identical. On msm8953
+ DPU the CRTC CTM has no degamma stage either.]
+---
+ hwc/HwcDisplay.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index e203a81..6ab9904 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -163,7 +163,9 @@ void HwcDisplay::SetColorTransformMatrix(
+     client_ctm_has_offset_ = TransformHasOffsetValue(
+         color_transform_matrix.data());
+     client_color_matrix_ = std::make_shared<HalColorTransformMatrix>(
+-        ColorUtil::ToLinearCtm(color_transform_matrix, color_mode_));
++        use_color_pipeline_
++            ? ColorUtil::ToLinearCtm(color_transform_matrix, color_mode_)
++            : color_transform_matrix);
+   }
+ 
+   UpdateColorTransformMatrix();
+-- 
+2.56.1
+

@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:09:24 +0100
+Subject: [PATCH 7/7] TEST ONLY: vendor.hwc.drm.stable_client_range=0 disables
+ the client range hysteresis
+
+For runtime A/B on one build (fw_restart). Not for upstream.
+---
+ compositor/GenericCompositionPlanner.cpp | 4 +++-
+ utils/properties.cpp                     | 6 ++++++
+ utils/properties.h                       | 1 +
+ 3 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
+index ae0bf2f..62be439 100644
+--- a/compositor/GenericCompositionPlanner.cpp
++++ b/compositor/GenericCompositionPlanner.cpp
+@@ -32,6 +32,7 @@
+ #include "drm/DrmPlane.h"
+ #include "hwc/HwcLayer.h"
+ #include "utils/log.h"
++#include "utils/properties.h"
+ 
+ namespace android::drm_hwcomposer {
+ 
+@@ -206,7 +207,8 @@ GenericCompositionPlanner::GetRetainedClientLayers(
+     const ICompositorDisplay* display,
+     const std::vector<const HwcLayer*>& layers,
+     std::tuple<size_t, size_t> fresh, bool use_cursor_plane) const {
+-  if (last_client_size_ == 0 || layers != last_layers_ ||
++  if (!Properties::StableClientRange() || last_client_size_ == 0 ||
++      layers != last_layers_ ||
+       last_client_start_ + last_client_size_ > layers.size()) {
+     return std::nullopt;
+   }
+diff --git a/utils/properties.cpp b/utils/properties.cpp
+index 9d6d692..8c7774b 100644
+--- a/utils/properties.cpp
++++ b/utils/properties.cpp
+@@ -158,6 +158,12 @@ auto Properties::ScaleWithGpu() -> bool {
+   return (property_get_bool("vendor.hwc.drm.scale_with_gpu", 0) != 0);
+ }
+ 
++auto Properties::StableClientRange() -> bool {
++  static const bool kStable = property_get_bool(
++                                  "vendor.hwc.drm.stable_client_range", 1) != 0;
++  return kStable;
++}
++
+ auto Properties::SnapSubpixelCrop() -> bool {
+   static const bool kSnap = property_get_bool(
+                                 "vendor.hwc.drm.snap_subpixel_crop", 0) != 0;
+diff --git a/utils/properties.h b/utils/properties.h
+index ce0b556..197b30e 100644
+--- a/utils/properties.h
++++ b/utils/properties.h
+@@ -33,6 +33,7 @@ class Properties {
+   static auto UseOverlayPlanes() -> bool;
+   static auto ScaleWithGpu() -> bool;
+   static auto SnapSubpixelCrop() -> bool;
++  static auto StableClientRange() -> bool;
+   static auto EnableVirtualDisplay() -> bool;
+   static auto EnableExternalDisplays() -> bool;
+   static auto EnableHdcpOnHotplug() -> bool;
+-- 
+2.56.1
+

@@ -1,7 +1,8 @@
-From 2a9359dd7a26419437e81be923ff33d1d4b3c47f Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: druby-luke <11366524+druby-luke@users.noreply.github.com>
-Date: Fri, 27 Nov 2026 18:13:26 +0100
-Subject: [PATCH] hwc: optionally snap sub-pixel layer geometry to whole pixels
+Date: Mon, 30 Nov 2026 18:46:20 +0100
+Subject: [PATCH 3/7] hwc: optionally snap sub-pixel layer geometry to whole
+ pixels
 
 Layers that move with fractional positions get a display frame rounded
 outwards by SurfaceFlinger (a 640 px wide SurfaceView at x = 38.6 gets a
@@ -15,16 +16,19 @@ producers of moving SurfaceViews (60 -> 37 fps).
 With vendor.hwc.drm.snap_subpixel_crop=1, if source and destination
 differ by at most one pixel, both use the smaller size, with a
 whole-pixel source offset inside the original crop. The error is at most
-one pixel at the layer's edge. Default off.
+one pixel at the layer's edge. The rectangles requested by SurfaceFlinger
+are kept separately and every snap starts from them, so a later update of
+only the crop or only the frame is not clipped by an earlier snap.
+Default off.
 ---
- hwc/HwcLayer.cpp     | 61 ++++++++++++++++++++++++++++++++++++++++++++
- hwc/HwcLayer.h       |  1 +
- utils/properties.cpp |  6 +++++
+ hwc/HwcLayer.cpp     | 72 ++++++++++++++++++++++++++++++++++++++++++--
+ hwc/HwcLayer.h       |  6 ++++
+ utils/properties.cpp |  6 ++++
  utils/properties.h   |  1 +
- 4 files changed, 69 insertions(+)
+ 4 files changed, 83 insertions(+), 2 deletions(-)
 
 diff --git a/hwc/HwcLayer.cpp b/hwc/HwcLayer.cpp
-index 459b0af..14e971a 100644
+index b6ec2cd..d7aec05 100644
 --- a/hwc/HwcLayer.cpp
 +++ b/hwc/HwcLayer.cpp
 @@ -16,7 +16,10 @@
@@ -46,13 +50,35 @@ index 459b0af..14e971a 100644
  
  namespace android::drm_hwcomposer {
  
-@@ -82,11 +86,68 @@ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
+@@ -61,13 +65,15 @@ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
+     sf_type_ = layer_properties.composition_type.value();
+   }
+   if (layer_properties.display_frame) {
+-    layer_data_.pi.display_frame = layer_properties.display_frame.value();
++    requested_display_frame_ = layer_properties.display_frame.value();
++    layer_data_.pi.display_frame = requested_display_frame_;
+   }
+   if (layer_properties.alpha) {
+     layer_data_.pi.alpha = layer_properties.alpha.value();
+   }
+   if (layer_properties.source_crop) {
+-    layer_data_.pi.source_crop = layer_properties.source_crop.value();
++    requested_source_crop_ = layer_properties.source_crop.value();
++    layer_data_.pi.source_crop = requested_source_crop_;
+   }
+   if (layer_properties.transform) {
+     layer_data_.pi.transform = layer_properties.transform.value();
+@@ -82,11 +88,73 @@ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
      brightness_ = layer_properties.brightness;
    }
  
 +  if (Properties::SnapSubpixelCrop() &&
 +      (layer_properties.source_crop || layer_properties.display_frame ||
 +       layer_properties.transform)) {
++    // Always start from the rectangles SurfaceFlinger asked for, so that a
++    // later update of only one of them is not clipped by an earlier snap.
++    layer_data_.pi.source_crop = requested_source_crop_;
++    layer_data_.pi.display_frame = requested_display_frame_;
 +    SnapSubpixelCrop();
 +  }
 +
@@ -69,6 +95,7 @@ index 459b0af..14e971a 100644
 +// alternates. If source and destination differ by at most one pixel, use the
 +// smaller of the two sizes for both, with a whole-pixel source offset inside
 +// the original crop. The error is at most one pixel at the layer's edge.
++// Only layer_data_.pi is changed; the requested rectangles are kept.
 +void HwcLayer::SnapSubpixelCrop() {
 +  auto& src_opt = layer_data_.pi.source_crop.f_rect;
 +  auto& dst_opt = layer_data_.pi.display_frame.i_rect;
@@ -116,7 +143,7 @@ index 459b0af..14e971a 100644
    if (!layer_data_.bi) {
      ALOGE("Internal error: PopulateLayerData called without valid bi.");
 diff --git a/hwc/HwcLayer.h b/hwc/HwcLayer.h
-index 95e7b6d..ba70d98 100644
+index 95e7b6d..19d6a6e 100644
 --- a/hwc/HwcLayer.h
 +++ b/hwc/HwcLayer.h
 @@ -115,6 +115,7 @@ class HwcLayer {
@@ -127,8 +154,20 @@ index 95e7b6d..ba70d98 100644
    void PopulateLayerData();
  
    friend class CompositorTestUtils;
+@@ -127,6 +128,11 @@ class HwcLayer {
+   uint32_t z_order_ = 0;
+   LayerData layer_data_;
+ 
++  // Geometry as requested by SurfaceFlinger. layer_data_.pi may hold a
++  // snapped copy (see SnapSubpixelCrop).
++  SrcRectInfo requested_source_crop_{};
++  DstRectInfo requested_display_frame_{};
++
+   /* The following buffer data can have 2 sources:
+    * 1 - Mapper@4 metadata API
+    * 2 - HWC@2 API
 diff --git a/utils/properties.cpp b/utils/properties.cpp
-index cc3e862..3e04653 100644
+index fe2b6ea..9d6d692 100644
 --- a/utils/properties.cpp
 +++ b/utils/properties.cpp
 @@ -158,6 +158,12 @@ auto Properties::ScaleWithGpu() -> bool {
@@ -145,10 +184,10 @@ index cc3e862..3e04653 100644
    return (property_get_bool("vendor.hwc.drm.enable_virtual_display", 0) != 0);
  }
 diff --git a/utils/properties.h b/utils/properties.h
-index fc53c57..4289326 100644
+index d19d42d..ce0b556 100644
 --- a/utils/properties.h
 +++ b/utils/properties.h
-@@ -33,6 +33,7 @@ class Properties {
+@@ -32,6 +32,7 @@ class Properties {
    static auto InternalDisplayNames() -> std::string;
    static auto UseOverlayPlanes() -> bool;
    static auto ScaleWithGpu() -> bool;

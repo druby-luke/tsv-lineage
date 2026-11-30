@@ -1,5 +1,8 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: druby-luke <11366524+druby-luke@users.noreply.github.com>
-Subject: [PATCH] drm_hwcomposer: client-compose layers that no plane can take
+Date: Mon, 30 Nov 2026 19:09:15 +0100
+Subject: [PATCH 5/7] drm_hwcomposer: client-compose layers that no plane can
+ take
 
 GenericCompositionPlanner only moved a layer to client composition for its
 SF type, a missing framebuffer, GPU CTM or forced GPU scaling. A layer that
@@ -16,11 +19,17 @@ blending) and client-compose only that layer if not.
 
 Assisted-by: LLM
 ---
+ compositor/GenericCompositionPlanner.cpp |  2 ++
+ compositor/ICompositorDisplay.h          |  7 +++++++
+ hwc/HwcDisplay.cpp                       | 10 ++++++++++
+ hwc/HwcDisplay.h                         |  1 +
+ 4 files changed, 20 insertions(+)
+
 diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
-index e17da4b..a0b36c0 100644
+index a4dd7fe..ae0bf2f 100644
 --- a/compositor/GenericCompositionPlanner.cpp
 +++ b/compositor/GenericCompositionPlanner.cpp
-@@ -201,6 +201,8 @@ bool GenericCompositionPlanner::IsClientLayer(const ICompositorDisplay* display,
+@@ -237,6 +237,8 @@ bool GenericCompositionPlanner::IsClientLayer(const ICompositorDisplay* display,
                                                const HwcLayer* layer) {
    return !HardwareSupportsLayerType(layer->GetSfType()) ||
           !layer->IsLayerUsableAsDevice() || display->CtmByGpu() ||
@@ -87,3 +96,6 @@ index 0071c1a..6b43088 100644
  
    bool UseColorPipeline() const override {
      return use_color_pipeline_;
+-- 
+2.56.1
+
