@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Kaechele <felix@kaechele.ca>
+Date: Sat, 14 Nov 2026 21:18:40 +0000
+Subject: [PATCH] ASoC: tas2781: support an optional output stage supply
+
+Some boards switch the amplifier power supply (PVDD) with a regulator,
+for example a GPIO controlled fixed regulator. The driver never enabled
+it, so the regulator framework turned it off as unused and the
+amplifier stayed silent even though it answered on I2C.
+
+Enable an optional "pvdd" supply before the reset GPIO is requested,
+which takes the device out of reset.
+
+Tested on a Lenovo ThinkSmart View (CD-18781Y), an APQ8053 based device
+with a TAS5782M driving its speaker.
+
+Signed-off-by: Felix Kaechele <felix@kaechele.ca>
+Source: https://git.kaechele.ca/felix/linux-sound-asoc/commit/d62dbd2f172b5862d6c29875e5f52c5e29099293
+Reference: https://github.com/isilweo/linux/commit/f58411b529a7726e27daae5f89044d3d24d09072
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+
+
+---
+diff --git a/sound/soc/codecs/tas2781-i2c.c b/sound/soc/codecs/tas2781-i2c.c
+index 6f349f88f194..b1a0358ce582 100644
+--- a/sound/soc/codecs/tas2781-i2c.c
++++ b/sound/soc/codecs/tas2781-i2c.c
+@@ -25,6 +25,7 @@
+ #include <linux/of_address.h>
+ #include <linux/of_irq.h>
+ #include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+@@ -2209,6 +2210,14 @@ static int tasdevice_i2c_probe(struct i2c_client *i2c)
+ 	tas_priv->chip_id = (uintptr_t)id_data->driver_data;
+ 	strscpy(tas_priv->dev_name, id_data->name, sizeof(tas_priv->dev_name));
+ 
++	/*
++	 * The output stage supply must be up before the device leaves reset,
++	 * which happens as soon as the reset GPIO is requested below.
++	 */
++	ret = devm_regulator_get_enable_optional(&i2c->dev, "pvdd");
++	if (ret && ret != -ENODEV)
++		return dev_err_probe(&i2c->dev, ret, "Failed to enable pvdd\n");
++
+ 	tasdevice_parse_dt(tas_priv);
+ 
+ 	ret = tasdevice_init(tas_priv);

@@ -48,7 +48,6 @@ with enforcing SELinux and verified boot disabled. The inherited userdebug
 | Batteryless health HAL and device tests | `health/` |
 | Platform / mainline sources | LineageOS `lineage-24.0`; exact revisions in the [locked manifest](manifests/locked.xml) |
 | Community kernel configuration | `upstream/xiaomi-mainline` Git submodule |
-| Maintained codec sources | `drivers/tas5782m`; copied with attribution and local fixes |
 | Changes to upstream projects | `patches/<Android project path>/0001-description.patch` |
 | Private firmware | 29 files; recorded checksums for [200628.084](config/firmware-CD_18781Y.200628.084.sha256) and [210228.109](config/firmware-CD_18781Y.210228.109.sha256); not distributed |
 | Build host | x86-64 Linux; dependencies in [Dockerfile](Dockerfile); budget **350 GiB free** |
@@ -111,7 +110,7 @@ local adaptation notes; preserve upstream authors and signoffs when rebasing.
 
 | Material | Source / licensing |
 |---|---|
-| TAS5782M codec | Origins, contributors and local changes in [drivers/tas5782m/README.md](drivers/tas5782m/README.md); GPL-2.0-only |
+| TAS5782M codec and RCA converter | Felix Kaechele's support for the kernel's `tas2781` driver; source references in the kernel patch headers and [tools/README.md](tools/README.md) |
 | Xiaomi kernel configuration | [android_device_xiaomi_mi89xx-mainline](https://github.com/LineageOS/android_device_xiaomi_mi89xx-mainline); pinned by the Git submodule; upstream notices apply |
 | ath10k firmware encoder | Origin and ISC license in [tools/README.md](tools/README.md) and the script's original notice |
 | libcamera and Android camera adapter | [Upstream libcamera](https://github.com/libcamera-org/libcamera), [TI Android integration](https://git.ti.com/cgit/android/external-libcamera/), and [Alessandro Fontana's Android fixes](https://github.com/alessandro-fontana/android_external_libcamera); original source notices retained |

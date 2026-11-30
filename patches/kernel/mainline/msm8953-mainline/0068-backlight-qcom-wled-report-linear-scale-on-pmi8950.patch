@@ -1,0 +1,34 @@
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Subject: [PATCH] backlight: qcom-wled: report a linear brightness scale on PMI8950
+
+The driver sets no backlight scale, so it reads "unknown". Userspace that
+has to choose a mapping then assumes the value is perceptually encoded:
+drm_hwcomposer applies an HLG OETF to Android's linear brightness before
+writing it. On the PMI8950 (Lenovo ThinkSmart View) the WLED brightness
+level is a plain 12-bit level for the LED strings with no curve in the
+hardware or the driver, so the curve was applied once too often: 11 %
+requested brightness became level 2338/4095 (57 %), the lowest setting
+about 39 %, and adaptive brightness had almost no range in a dim room.
+With a linear scale the same requests give 10-11 % and 4 %.
+
+Only PMI8950 was tested, so the scale is set for that compatible only.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/video/backlight/qcom-wled.c b/drivers/video/backlight/qcom-wled.c
+index 05610136d..000000000 100644
+--- a/drivers/video/backlight/qcom-wled.c
++++ b/drivers/video/backlight/qcom-wled.c
+@@ -1754,6 +1754,12 @@ static int wled_probe(struct platform_device *pdev)
+ 
+ 	memset(&props, 0, sizeof(struct backlight_properties));
+ 	props.type = BACKLIGHT_RAW;
++	/*
++	 * On PMI8950 the brightness level is not perceptually encoded, so
++	 * report it as linear. The other WLED variants were not checked.
++	 */
++	if (of_device_is_compatible(pdev->dev.of_node, "qcom,pmi8950-wled"))
++		props.scale = BACKLIGHT_SCALE_LINEAR;
+ 	props.brightness = val;
+ 	props.max_brightness = wled->max_brightness;
+ 	bl = devm_backlight_device_register(&pdev->dev, wled->name,

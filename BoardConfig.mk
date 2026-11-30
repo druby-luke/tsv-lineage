@@ -87,7 +87,7 @@ BOARD_VENDOR_KERNEL_MODULES_LOAD := \
     q6asm-dai.ko \
     q6routing.ko \
     q6voice-dai.ko \
-    snd-soc-tas5782m.ko \
+    snd-soc-tas2781-i2c.ko \
     msm.ko \
     panel-lenovo-cd-18781y-ft8201.ko \
     panel-lenovo-cd-18781y-hx83100a.ko \

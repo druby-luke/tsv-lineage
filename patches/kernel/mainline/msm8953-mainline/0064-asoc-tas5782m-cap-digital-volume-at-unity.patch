@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isilweo <isilweo@gmail.com>
+Date: Sat, 28 Nov 2026 09:55:22 +0100
+Subject: [PATCH] ASoC: tas2781: limit the TAS5782M digital volume to 0 dB
+
+The TAS5782M digital volume register goes from +24 dB (0x00) through
+0 dB (0x30) to -103 dB (0xfe), and 0xff mutes. The control exposed the
+whole range up to +24 dB and never muted. With the control used as the
+hardware volume (as the cd-18781y UCM does), PipeWire put 100% at
++24 dB, so the top quarter of the slider only clipped, a 5% step near the
+top changed the level by 2-3 dB, and 0% left the amplifier at an audible
+level.
+
+Expose 0 (mute) to 207 (0 dB) instead, in 0.5 dB steps, with the TLV
+mute flag, through TAS5782M specific get/put callbacks that keep the
+register mapping.
+
+Assisted-by: Claude:claude-opus-5-5
+Source: https://github.com/isilweo/linux/commit/af8a61f2be21c8d07ce39dc1d4efbe46024b31ee
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+
+
+---
+diff --git a/sound/soc/codecs/tas2781-i2c.c b/sound/soc/codecs/tas2781-i2c.c
+index 6bae6055805e..d018440133b6 100644
+--- a/sound/soc/codecs/tas2781-i2c.c
++++ b/sound/soc/codecs/tas2781-i2c.c
+@@ -962,10 +962,66 @@ static const struct snd_kcontrol_new tas2781_snd_controls[] = {
+ 		tas2781_digital_putvol, tas2781_dvc_tlv),
+ };
+ 
++/*
++ * TAS5782M digital volume: register 0x00 is +24 dB, 0x30 is 0 dB, 0xfe is
++ * -103 dB in 0.5 dB steps, and 0xff mutes. Expose 0 (mute) up to 0 dB only:
++ * the gain above 0 dB just clips a full scale signal, and with it a volume
++ * slider spends its top quarter on that. Control value v sets register
++ * 0xfe - v + 1, so 1 is -103 dB and TAS5782M_DVC_MAX is 0 dB.
++ */
++#define TAS5782M_DVC_MAX	207
++#define TAS5782M_DVC_MUTE	0xff
++
++static const DECLARE_TLV_DB_SCALE(tas5782m_dvc_tlv, -10350, 50, 1);
++
++static int tas5782m_getvol(struct snd_kcontrol *kcontrol,
++	struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
++	struct tasdevice_priv *tas_priv = snd_soc_component_get_drvdata(codec);
++	int ret, val;
++
++	guard(mutex)(&tas_priv->codec_lock);
++	ret = tasdevice_dev_read(tas_priv, 0, TAS5782M_DVC_LEVEL, &val);
++	if (ret)
++		return ret;
++
++	ucontrol->value.integer.value[0] = val == TAS5782M_DVC_MUTE ? 0 :
++		clamp(0xff - val, 1, TAS5782M_DVC_MAX);
++	return 0;
++}
++
++static int tas5782m_putvol(struct snd_kcontrol *kcontrol,
++	struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
++	struct tasdevice_priv *tas_priv = snd_soc_component_get_drvdata(codec);
++	long v = ucontrol->value.integer.value[0];
++	int i, ret, old, reg, changed = 0;
++
++	if (v < 0 || v > TAS5782M_DVC_MAX)
++		return -EINVAL;
++	reg = v ? 0xff - v : TAS5782M_DVC_MUTE;
++
++	guard(mutex)(&tas_priv->codec_lock);
++	for (i = 0; i < tas_priv->ndev; i++) {
++		ret = tasdevice_dev_read(tas_priv, i, TAS5782M_DVC_LEVEL, &old);
++		if (ret)
++			return ret;
++		if (old == reg)
++			continue;
++		ret = tasdevice_dev_write(tas_priv, i, TAS5782M_DVC_LEVEL, reg);
++		if (ret)
++			return ret;
++		changed = 1;
++	}
++	return changed;
++}
++
+ static const struct snd_kcontrol_new tas5782m_snd_controls[] = {
+-	SOC_SINGLE_RANGE_EXT_TLV("Speaker Digital Volume", TAS5782M_DVC_LEVEL,
+-		0, 0, 254, 1, tas2781_amp_getvol,
+-		tas2781_amp_putvol, tas5825_dvc_tlv),
++	SOC_SINGLE_EXT_TLV("Speaker Digital Volume", SND_SOC_NOPM, 0,
++		TAS5782M_DVC_MAX, 0, tas5782m_getvol, tas5782m_putvol,
++		tas5782m_dvc_tlv),
+ };
+ 
+ static const struct snd_kcontrol_new tas5825_snd_controls[] = {

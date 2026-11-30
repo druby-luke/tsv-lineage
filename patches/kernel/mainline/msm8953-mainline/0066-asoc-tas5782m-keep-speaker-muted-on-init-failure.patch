@@ -1,0 +1,370 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Sat, 28 Nov 2026 20:04:31 -0800
+Subject: [PATCH] ASoC: tas5782m: keep the speaker muted until DSP setup succeeds
+
+Keep MUTE asserted from probe and across each RCA power sequence. The
+ThinkSmart calibration contains a DAC unmute near the end of the init
+profile, so an amplifier register alone cannot guard partial programming.
+Propagate RCA write errors and require a separate init profile before
+allowing playback. Other TAS devices retain the existing RCA behavior.
+
+Leave the speaker muted on failure and retry DSP initialization at the
+next power-up.
+
+Source: https://git.kaechele.ca/felix/linux-sound-asoc/commit/56d03495fc34e1c946ebb85f91b0c0bc1c67d4b2
+Reference: https://github.com/isilweo/linux/commit/b5e95424b68e21da8ad969791ace000b01122a6e
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+
+
+---
+diff --git a/include/sound/tas2781-dsp.h b/include/sound/tas2781-dsp.h
+index e845687..2492595 100644
+--- a/include/sound/tas2781-dsp.h
++++ b/include/sound/tas2781-dsp.h
+@@ -216,7 +216,7 @@ struct tasdevice_rca {
+ 	int init_profile_id;
+ };
+ 
+-void tasdevice_select_cfg_blk(void *context, int conf_no,
++int tasdevice_select_cfg_blk(void *context, int conf_no,
+ 	unsigned char block_type);
+ void tasdevice_config_info_remove(void *context);
+ void tasdevice_dsp_remove(void *context);
+diff --git a/include/sound/tas2781.h b/include/sound/tas2781.h
+index a221b6e..33f6ff8 100644
+--- a/include/sound/tas2781.h
++++ b/include/sound/tas2781.h
+@@ -208,6 +208,7 @@ struct tasdevice_priv {
+ #endif
+ 	struct tasdevice_fw *fmw;
+ 	struct gpio_desc *reset;
++	struct gpio_desc *mute;
+ 	struct mutex codec_lock;
+ 	struct regmap *regmap;
+ 	struct device *dev;
+diff --git a/sound/soc/codecs/tas2781-fmwlib.c b/sound/soc/codecs/tas2781-fmwlib.c
+index 2fcb065..5d33f8a 100644
+--- a/sound/soc/codecs/tas2781-fmwlib.c
++++ b/sound/soc/codecs/tas2781-fmwlib.c
+@@ -876,15 +876,19 @@ out:
+ }
+ 
+ static int tasdevice_process_block(void *context, unsigned char *data,
+-	unsigned char dev_idx, int sublocksize)
++	unsigned char dev_idx, int sublocksize, bool strict)
+ {
+ 	struct tasdevice_priv *tas_priv = (struct tasdevice_priv *)context;
+-	int subblk_offset, chn, chnend, rc;
+-	unsigned char subblk_typ = data[1];
++	int subblk_offset = 0, chn, chnend, rc;
++	unsigned char subblk_typ;
+ 	int blktyp = dev_idx & 0xC0;
+ 	int idx = dev_idx & 0x3F;
+ 	bool is_err = false;
+ 
++	if (strict && sublocksize < 4)
++		return -EINVAL;
++	subblk_typ = data[1];
++
+ 	if (idx) {
+ 		chn = idx - 1;
+ 		chnend = idx;
+@@ -925,6 +929,8 @@ static int tasdevice_process_block(void *context, unsigned char *data,
+ 					data[subblk_offset + 3]);
+ 				if (rc < 0 &&
+ 				    !(tas_priv->isspi && rc == -EXDEV)) {
++					if (strict)
++						return rc;
+ 					is_err = true;
+ 					dev_err(tas_priv->dev,
+ 					"process_block: single write error\n");
+@@ -945,6 +951,8 @@ static int tasdevice_process_block(void *context, unsigned char *data,
+ 				break;
+ 			}
+ 			if (len % 4) {
++				if (strict)
++					return -EINVAL;
+ 				dev_err(tas_priv->dev,
+ 					"%s:Bst-len(%u)not div by 4\n",
+ 					__func__, len);
+@@ -957,6 +965,8 @@ static int tasdevice_process_block(void *context, unsigned char *data,
+ 				data[subblk_offset + 2]),
+ 				&(data[subblk_offset + 4]), len);
+ 			if (rc < 0 && !(tas_priv->isspi && rc == -EXDEV)) {
++				if (strict)
++					return rc;
+ 				is_err = true;
+ 				dev_err(tas_priv->dev,
+ 					"%s: bulk_write error = %d\n",
+@@ -995,6 +1005,8 @@ static int tasdevice_process_block(void *context, unsigned char *data,
+ 				data[subblk_offset + 1],
+ 				data[subblk_offset + 5]);
+ 			if (rc < 0 && !(tas_priv->isspi && rc == -EXDEV)) {
++				if (strict)
++					return rc;
+ 				is_err = true;
+ 				dev_err(tas_priv->dev,
+ 					"%s: update_bits error = %d\n",
+@@ -1003,8 +1015,12 @@ static int tasdevice_process_block(void *context, unsigned char *data,
+ 			subblk_offset += 6;
+ 			break;
+ 		default:
++			if (strict)
++				return -EINVAL;
+ 			break;
+ 		}
++		if (strict && is_err)
++			return -EINVAL;
+ 		if (is_err == true && blktyp != 0) {
+ 			if (blktyp == 0x80) {
+ 				tas_priv->tasdevice[chn].cur_prog = -1;
+@@ -1017,32 +1033,40 @@ static int tasdevice_process_block(void *context, unsigned char *data,
+ 	return subblk_offset;
+ }
+ 
+-void tasdevice_select_cfg_blk(void *pContext, int conf_no,
++int tasdevice_select_cfg_blk(void *pContext, int conf_no,
+ 	unsigned char block_type)
+ {
+ 	struct tasdevice_priv *tas_priv = (struct tasdevice_priv *) pContext;
++	bool strict = tas_priv->chip_id == TAS5782M;
+ 	struct tasdevice_rca *rca = &(tas_priv->rcabin);
+ 	struct tasdevice_config_info **cfg_info = rca->cfg_info;
+ 	struct tasdev_blk_data **blk_data;
+ 	int j, k, chn, chnend;
++	bool applied = false;
+ 
+-	if (conf_no >= rca->ncfgs || conf_no < 0 || !cfg_info) {
++	if (conf_no >= rca->ncfgs || conf_no < 0 || !cfg_info ||
++	    !cfg_info[conf_no]) {
+ 		dev_err(tas_priv->dev, "conf_no should be not more than %u\n",
+ 			rca->ncfgs);
+-		return;
++		return -EINVAL;
+ 	}
+ 	blk_data = cfg_info[conf_no]->blk_data;
+ 
+ 	for (j = 0; j < (int)cfg_info[conf_no]->real_nblocks; j++) {
+-		unsigned int length = 0, rc = 0;
++		unsigned int length = 0;
++		int rc;
+ 
+ 		if (block_type > 5 || block_type < 2) {
+ 			dev_err(tas_priv->dev,
+ 				"block_type should be in range from 2 to 5\n");
+-			break;
++			return -EINVAL;
+ 		}
+ 		if (block_type != blk_data[j]->block_type)
+ 			continue;
++		if (strict && (!tas_priv->ndev ||
++			       blk_data[j]->dev_idx > tas_priv->ndev ||
++			       !blk_data[j]->n_subblks))
++			return -EINVAL;
+ 
+ 		for (k = 0; k < (int)blk_data[j]->n_subblks; k++) {
+ 			if (blk_data[j]->dev_idx) {
+@@ -1058,7 +1082,9 @@ void tasdevice_select_cfg_blk(void *pContext, int conf_no,
+ 			rc = tasdevice_process_block(tas_priv,
+ 				blk_data[j]->regdata + length,
+ 				blk_data[j]->dev_idx,
+-				blk_data[j]->block_size - length);
++				blk_data[j]->block_size - length, strict);
++			if (rc < 0)
++				return rc;
+ 			length += rc;
+ 			if (blk_data[j]->block_size < length) {
+ 				dev_err(tas_priv->dev,
+@@ -1068,10 +1094,15 @@ void tasdevice_select_cfg_blk(void *pContext, int conf_no,
+ 				break;
+ 			}
+ 		}
+-		if (length != blk_data[j]->block_size)
++		if (length != blk_data[j]->block_size) {
+ 			dev_err(tas_priv->dev, "%s: %u %u size is not same\n",
+ 				__func__, length, blk_data[j]->block_size);
++			if (strict)
++				return -EINVAL;
++		}
++		applied = true;
+ 	}
++	return strict && !applied ? -EINVAL : 0;
+ }
+ EXPORT_SYMBOL_NS_GPL(tasdevice_select_cfg_blk, "SND_SOC_TAS2781_FMWLIB");
+ 
+@@ -1084,7 +1115,7 @@ static int tasdevice_load_block_kernel(
+ 
+ 	for (i = 0, length = 0; i < block->nr_subblocks; i++) {
+ 		int rc = tasdevice_process_block(tasdevice, data + length,
+-			block->dev_idx, blk_size - length);
++			block->dev_idx, blk_size - length, false);
+ 		if (rc < 0) {
+ 			dev_err(tasdevice->dev,
+ 				"%s: %u %u sublock write error\n",
+diff --git a/sound/soc/codecs/tas2781-i2c.c b/sound/soc/codecs/tas2781-i2c.c
+index d018440..1bd4775 100644
+--- a/sound/soc/codecs/tas2781-i2c.c
++++ b/sound/soc/codecs/tas2781-i2c.c
+@@ -1842,7 +1842,15 @@ static void tasdevice_fw_ready(const struct firmware *fmw,
+ 		tasdevice_config_info_remove(tas_priv);
+ 		goto out;
+ 	}
+-	tasdevice_create_control(tas_priv);
++	if (tas_priv->chip_id == TAS5782M) {
++		if (tas_priv->rcabin.init_profile_id <= 0) {
++			dev_err(tas_priv->dev, "RCA requires a separate init profile\n");
++			tasdevice_config_info_remove(tas_priv);
++			goto out;
++		}
++	} else {
++		tasdevice_create_control(tas_priv);
++	}
+ 
+ 	tasdevice_dsp_remove(tas_priv);
+ 	tasdevice_calbin_remove(tas_priv);
+@@ -1967,38 +1975,57 @@ out:
+ 	release_firmware(fmw);
+ }
+ 
+-static int tasdevice_dapm_event(struct snd_soc_dapm_widget *w,
+-			struct snd_kcontrol *kcontrol, int event)
++static int tas5782m_speaker_event(struct tasdevice_priv *tas_priv, bool standby)
+ {
+-	struct snd_soc_component *codec = snd_soc_dapm_to_component(w->dapm);
+-	struct tasdevice_priv *tas_priv = snd_soc_component_get_drvdata(codec);
+-	int state = 0;
++	int ret;
+ 
+-	guard(mutex)(&tas_priv->codec_lock);
+-	if (event == SND_SOC_DAPM_PRE_PMD)
+-		state = 1;
++	gpiod_set_value_cansleep(tas_priv->mute, 1);
++	if (tas_priv->fw_state != TASDEVICE_RCA_FW_OK)
++		return -EINVAL;
+ 
+-	/*
+-	 * Writes to the TAS5782M coefficient RAM only take effect while the
+-	 * I2S clocks are running and the DSP is out of standby; its control
+-	 * registers have no such restriction. The init profile loads the DSP
+-	 * coefficients, so it cannot be applied in tasdevice_fw_ready().
+-	 * Apply it once, on the first power-up, when the clocks run. The
+-	 * coefficients are kept in standby, so later streams only need the
+-	 * regular profile.
+-	 */
+-	if (tas_priv->chip_id == TAS5782M && !state &&
+-	    !tas_priv->init_profile_done &&
+-	    tas_priv->fw_state == TASDEVICE_RCA_FW_OK &&
+-	    tas_priv->rcabin.init_profile_id >= 0) {
+-		tasdevice_select_cfg_blk(tas_priv,
++	if (standby) {
++		ret = tasdevice_select_cfg_blk(tas_priv, 0,
++			TASDEVICE_BIN_BLK_PRE_SHUTDOWN);
++		if (ret)
++			goto fail;
++		return 0;
++	}
++
++	/* Coefficient RAM needs running I2S clocks and survives standby. */
++	if (!tas_priv->init_profile_done) {
++		ret = tasdevice_select_cfg_blk(tas_priv,
+ 			tas_priv->rcabin.init_profile_id,
+ 			TASDEVICE_BIN_BLK_PRE_POWER_UP);
++		if (ret)
++			goto fail;
+ 		tas_priv->init_profile_done = true;
+ 	}
+ 
+-	tasdevice_tuning_switch(tas_priv, state, false);
++	ret = tasdevice_select_cfg_blk(tas_priv, 0, TASDEVICE_BIN_BLK_PRE_POWER_UP);
++	if (ret)
++		goto fail;
++	gpiod_set_value_cansleep(tas_priv->mute, 0);
++	return 0;
++
++fail:
++	tas_priv->init_profile_done = false;
++	dev_err(tas_priv->dev, "RCA speaker sequence failed (%d); hardware mute retained\n",
++		ret);
++	return ret;
++}
++
++static int tasdevice_dapm_event(struct snd_soc_dapm_widget *w,
++			struct snd_kcontrol *kcontrol, int event)
++{
++	struct snd_soc_component *codec = snd_soc_dapm_to_component(w->dapm);
++	struct tasdevice_priv *tas_priv = snd_soc_component_get_drvdata(codec);
++	bool standby = event == SND_SOC_DAPM_PRE_PMD;
++
++	guard(mutex)(&tas_priv->codec_lock);
++	if (tas_priv->chip_id == TAS5782M)
++		return tas5782m_speaker_event(tas_priv, standby);
+ 
++	tasdevice_tuning_switch(tas_priv, standby, false);
+ 	return 0;
+ }
+ 
+@@ -2010,6 +2037,8 @@ static int tasdevice_capture_dapm_event(struct snd_soc_dapm_widget *w,
+ 	int state = 0;
+ 
+ 	guard(mutex)(&tas_priv->codec_lock);
++	if (tas_priv->chip_id == TAS5782M)
++		return 0;
+ 	if (event == SND_SOC_DAPM_PRE_PMD)
+ 		state = 1;
+ 	tasdevice_tuning_switch(tas_priv, state, true);
+@@ -2195,6 +2224,11 @@ static void tasdevice_deinit(void *context)
+ 	struct tasdevice *tasdev = tas_priv->tasdevice;
+ 	int i;
+ 
++	if (tas_priv->chip_id == TAS5782M) {
++		gpiod_set_value_cansleep(tas_priv->mute, 1);
++		tas_priv->init_profile_done = false;
++	}
++
+ 	for (i = 0; i < tas_priv->ndev; i++)
+ 		kfree(tasdev[i].cali_data_backup);
+ 
+@@ -2271,6 +2305,9 @@ static void tasdevice_parse_dt(struct tasdevice_priv *tas_priv)
+ 	device_property_read_string(&client->dev, "firmware-name",
+ 		&tas_priv->rca_fw_name);
+ 
++	if (tas_priv->chip_id == TAS5782M)
++		return;
++
+ 	tas_priv->reset = devm_gpiod_get_optional(&client->dev,
+ 			"reset", GPIOD_OUT_HIGH);
+ 	if (IS_ERR(tas_priv->reset))
+@@ -2308,10 +2345,19 @@ static int tasdevice_i2c_probe(struct i2c_client *i2c)
+ 	tas_priv->chip_id = (uintptr_t)id_data->driver_data;
+ 	strscpy(tas_priv->dev_name, id_data->name, sizeof(tas_priv->dev_name));
+ 
+-	/*
+-	 * The output stage supply must be up before the device leaves reset,
+-	 * which happens as soon as the reset GPIO is requested below.
+-	 */
++	if (tas_priv->chip_id == TAS5782M) {
++		tas_priv->mute = devm_gpiod_get(&i2c->dev, "mute", GPIOD_OUT_HIGH);
++		if (IS_ERR(tas_priv->mute))
++			return dev_err_probe(&i2c->dev, PTR_ERR(tas_priv->mute),
++					     "Failed to get speaker mute GPIO\n");
++
++		tas_priv->reset = devm_gpiod_get_optional(&i2c->dev, "reset", GPIOD_OUT_LOW);
++		if (IS_ERR(tas_priv->reset))
++			return dev_err_probe(&i2c->dev, PTR_ERR(tas_priv->reset),
++					     "Failed to get reset GPIO\n");
++	}
++
++	/* Power the output stage before releasing reset. */
+ 	ret = devm_regulator_get_enable_optional(&i2c->dev, "pvdd");
+ 	if (ret && ret != -ENODEV)
+ 		return dev_err_probe(&i2c->dev, ret, "Failed to enable pvdd\n");
+@@ -2323,6 +2369,8 @@ static int tasdevice_i2c_probe(struct i2c_client *i2c)
+ 		goto err;
+ 
+ 	tasdevice_reset(tas_priv);
++	if (tas_priv->chip_id == TAS5782M && tas_priv->reset)
++		usleep_range(10000, 15000);
+ 
+ 	ret = devm_snd_soc_register_component(tas_priv->dev,
+ 		&soc_codec_driver_tasdevice,

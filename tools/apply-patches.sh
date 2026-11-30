@@ -35,14 +35,6 @@ if [[ ${#queues[@]} == 0 ]]; then
     exit 1
 fi
 
-codec="$android/kernel/mainline/msm8953-mainline/sound/soc/codecs"
-for file in "$root"/drivers/tas5782m/*.[ch]; do
-    if [[ -e "$codec/${file##*/}" || -L "$codec/${file##*/}" ]]; then
-        echo "Refusing to replace existing codec source: $codec/${file##*/}" >&2
-        exit 1
-    fi
-done
-cp "$root"/drivers/tas5782m/*.[ch] "$codec/"
 for ((i = 0; i < ${#queues[@]}; i++)); do
     echo "Patching ${projects[$i]}"
     for patch in "${queues[$i]}"/*.patch; do
