@@ -104,6 +104,14 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.v4l2_codec2.decode_concurrent_instances=1 \
     debug.stagefright.c2-poolmask=0xfe0000
 
+# No multisampled EGLConfigs (Mesa patch 0021). The Adreno 506 has no
+# EXT_multisampled_render_to_texture, so a 4x MSAA window costs a full MSAA render and
+# resolve per frame; Flutter Impeller takes such a config whenever offered (about half
+# Skia's frame rate). Nothing in the platform asks for MSAA configs. To compare:
+# setprop debug.mesa.egl.max.samples 4 (debug. wins over vendor.), restart the app.
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.mesa.egl.max.samples=0
+
 PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.iio.accel.name=BMA253_Accelerometer \
     ro.vendor.iio.accel.vendor=Bosch \
