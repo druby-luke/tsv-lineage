@@ -1,0 +1,2 @@
+# Kiosk Satellite reads this at its first start (device.mk); build_prop is readable by every domain
+ro.kiosk_satellite.legacy_renderer    u:object_r:build_prop:s0 exact int
