@@ -36,8 +36,10 @@ on post-fs-data
     write /sys/devices/platform/i2c-sensors/i2c-0/0-0051/iio:device0/in_proximity_integration_time 0.000768
 
 # Reduce frequency churn on the shared CPU policy without pinning its clock.
+# Fork: 5 ms instead of upstream's 20 ms. Measured on unit 1 (b40, tools/govab.sh): 5 ms halves the changes/s and
+# sugov CPU with unchanged frame times; 20 ms doubles the TsvBench list CPU time per frame (8 -> 17.5 ms p50).
 on property:sys.boot_completed=1
-    write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 20000
+    write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 5000
 
 # Adreno 506: use Mesa GMEM tiling instead of the qcom-common "sysmem" quirk.
 # Measured on CD-18781Y (2026-11-15): launcher jank 48% -> 16%, Settings p50 19 -> 12 ms, no visible artifacts.
