@@ -33,7 +33,7 @@ on post-fs-data
 
 # Reduce frequency churn on the shared CPU policy without pinning its clock.
 on property:sys.boot_completed=1
-    write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 20000
+    write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 5000
 
 # Adreno 506: use Mesa GMEM tiling instead of the qcom-common "sysmem" quirk.
 # Measured on CD-18781Y (2026-11-15): launcher jank 48% -> 16%, Settings p50 19 -> 12 ms, no visible artifacts.
