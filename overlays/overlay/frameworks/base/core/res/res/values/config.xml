@@ -28,4 +28,8 @@
         <item>224</item>
         <item>255</item>
     </integer-array>
+    <!-- Don't pin the home app (Launcher3, ~54 MB of locked memory). On this device Kiosk Satellite is in front
+         almost all the time and Launcher3 is rarely shown, so the pinned pages are better left reclaimable.
+         WebView stays pinned: the dashboard renderer uses it constantly. -->
+    <integer name="config_pinnerHomePinBytes">0</integer>
 </resources>
