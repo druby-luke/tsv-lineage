@@ -13,6 +13,9 @@ on early-init
 
 on init
     write /sys/block/zram0/comp_algorithm lz4
+    # zstd as second algorithm, before swapon_all sets the size (the kernel only accepts it then). mmd sees
+    # recompression as activated and recompresses pages idle for 1-4 h (props in device.mk): about -29 % zram.
+    write /sys/block/zram0/recomp_algorithm algo=zstd
 
 on property:persist.sys.zram_enabled=1
     swapon_all /vendor/etc/fstab.thinksmart

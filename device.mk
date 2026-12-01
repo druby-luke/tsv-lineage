@@ -103,7 +103,15 @@ PRODUCT_SYSTEM_PROPERTIES += \
     ro.kiosk_satellite.legacy_renderer=1 \
     ro.sf.lcd_density=160 \
     persist.sys.zram_enabled=1 \
+    mm.zram.maintenance.require_device_idle=false \
+    mm.zram.maintenance.require_battery_not_low=false \
     sys.use_memfd=true
+
+# mmd (vendor-set props): recompress zram pages idle 1-4 h with zstd (recomp_algorithm set in init.thinksmart.rc).
+# The maintenance job above runs hourly without waiting for device idle, which an always-on kiosk never reaches.
+PRODUCT_VENDOR_PROPERTIES += \
+    mmd.zram.recompression.enabled=true \
+    mmd.zram.recompression.min_idle_seconds=3600
 
 # vendor.mesa.egl.max.samples=0 (Mesa patch 0021): no multisampled EGLConfigs. The Adreno 506 has
 # no EXT_multisampled_render_to_texture, so a 4x MSAA window costs a full MSAA render + resolve
