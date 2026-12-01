@@ -169,3 +169,19 @@ PRODUCT_SYSTEM_PROPERTIES += pm.dexopt.install=speed
 
 # Camera app (the mini tablet config leaves it out); camera works through libcamera.
 PRODUCT_PACKAGES += Aperture
+
+# TEST (b42go): Android Go / low-RAM mode as a whole, to evaluate against b42 (salaman: "Android Go is worth
+# evaluating"). Values from build/make/target/product/go_defaults_common.mk + board/go_defaults*.prop, without
+# Go's handheld feature list (our thinksmart-core-hardware.xml stays) and without the GMS release configs.
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.config.low_ram=true
+PRODUCT_SYSTEM_PROPERTIES += \
+    ro.lmk.critical_upgrade=true \
+    ro.lmk.upgrade_pressure=40 \
+    ro.lmk.downgrade_pressure=60 \
+    ro.lmk.kill_heaviest_task=false \
+    dalvik.vm.heapgrowthlimit=128m \
+    dalvik.vm.heapsize=256m
+PRODUCT_SYSTEM_SERVER_COMPILER_FILTER := speed-profile
+PRODUCT_MINIMIZE_JAVA_DEBUG_INFO := true
+MALLOC_LOW_MEMORY := true
