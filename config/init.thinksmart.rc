@@ -31,11 +31,6 @@ on late-fs
     mount_all /vendor/etc/fstab.thinksmart --late
 
 on post-fs-data
-    # WebView low-end device mode for the Kiosk Satellite dashboard renderer: -26 MB PSS, no measured jank or
-    # visual cost. WebView reads this file only on debuggable (userdebug/eng) builds.
-    mkdir /data/local/tmp 0771 shell shell
-    write /data/local/tmp/webview-command-line "_ --enable-low-end-device-mode"
-    chmod 0644 /data/local/tmp/webview-command-line
     # modules.load probes VCNL4200 before BMA253 to retain iio:device0.
     # Lenovo DSP profile: 75 mA setting, two pulses, 8T (driver ABI encoding).
     wait /sys/devices/platform/i2c-sensors/i2c-0/0-0051/iio:device0/in_proximity_integration_time 10
