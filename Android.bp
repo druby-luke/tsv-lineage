@@ -1,6 +1,15 @@
 soong_namespace {
 }
 
+cc_binary {
+    name: "thinksmart_fluence_listener",
+    srcs: ["audio/fluence/listener.c"],
+    include_dirs: ["kernel/mainline/msm8953-mainline/drivers/misc"],
+    shared_libs: ["libcutils", "liblog"],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+    vendor: true,
+}
+
 prebuilt_etc {
     name: "fstab.thinksmart",
     src: "config/fstab.thinksmart",

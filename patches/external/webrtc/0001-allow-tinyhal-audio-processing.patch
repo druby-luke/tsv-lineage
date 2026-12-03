@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Mon, 30 Nov 2026 22:14:00 -0800
+Subject: [PATCH] Allow TinyHAL to use WebRTC audio processing
+
+Expose the existing audio processing library only to TinyHAL's audio
+package for the optional speaker echo cancellation build and its host test.
+
+Origin: Local ThinkSmart View port
+Source: https://android.googlesource.com/platform/external/webrtc/
+License: BSD-3-Clause (modified upstream build file)
+Base-commit: 1895dc1134c158561e0ef668734d86d6bb20d993
+Apply in filename order within this project.
+
+---
+diff --git a/Android.bp b/Android.bp
+--- a/Android.bp
++++ b/Android.bp
+@@ -6440,5 +6440,6 @@ cc_library_static {
+     },
+     visibility: [
++        "//external/tinyhal/audio",
+         "//vendor:__subpackages__",
+     ],
+ }

@@ -27,6 +27,11 @@ $(call inherit-product, device/mainline/qcom-common/mainline_qcom-common.mk)
 $(call inherit-product, frameworks/native/build/phone-xhdpi-2048-dalvik-heap.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
 $(call soong_config_set,mainline_common_libinit,set_properties_from,devicetree)
+$(call soong_config_set_bool,tinyhal,thinksmart_fluence,true)
+
+ifeq ($(THINKSMART_VOICE_AEC),true)
+$(call soong_config_set_bool,tinyhal,voice_aec,true)
+endif
 
 PRODUCT_SHIPPING_API_LEVEL := 27
 PRODUCT_AAPT_CONFIG := normal large xlarge hdpi xhdpi
@@ -43,6 +48,7 @@ PRODUCT_PACKAGES += \
     fstab.thinksmart.ramdisk \
     init.thinksmart.rc \
     init.recovery.thinksmart.rc \
+    thinksmart_fluence_listener \
     thinksmart_gpu_watchdog \
     watchdogd \
     watchdogd.recovery

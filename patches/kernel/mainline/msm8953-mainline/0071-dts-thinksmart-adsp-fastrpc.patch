@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Wed, 02 Dec 2026 18:12:58 -0800
+Subject: [PATCH] arm64: dts: thinksmart: describe the ADSP FastRPC context
+
+Describe the secure ADSP channel using the translated ThinkSmart IOMMU
+stream validated by the bring-up. Apply after the existing ThinkSmart
+board patches.
+
+Source: local ThinkSmart View ADSP bring-up.
+Reference: https://github.com/salaman/tsv-lineage/issues/19
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+---
+ .../boot/dts/qcom/apq8053-lenovo-cd-18781y.dts     | 24 ++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts b/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
+index 44e5e3a..66e4044 100644
+--- a/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
++++ b/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
+@@ -539,6 +539,30 @@
+ 
+ &lpass {
+ 	status = "okay";
++
++	smd-edge {
++		fastrpc {
++			compatible = "qcom,fastrpc";
++			qcom,smd-channels = "fastrpcsmd-apps-dsp";
++			label = "adsp";
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			compute-cb@8 {
++				compatible = "qcom,fastrpc-compute-cb";
++				reg = <8>;
++				iommus = <&apps_iommu 0x11>;
++			};
++		};
++	};
++};
++
++&apps_iommu {
++	iommu-ctx@11000 {
++		compatible = "qcom,msm-iommu-v1-ns";
++		reg = <0x11000 0x1000>;
++		interrupts = <GIC_SPI 106 IRQ_TYPE_LEVEL_HIGH>;
++	};
+ };
+ 
+ &lpass_codec {

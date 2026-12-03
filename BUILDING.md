@@ -141,6 +141,24 @@ command above with the speaker DSP file:
 adb exec-out cat /dev/block/by-name/modem > private/modem.img
 ```
 
+### Add the private Fluence firmware
+
+The normal build needs two signed Hexagon modules from the stock `dsp`
+partition and the recognition calibration from the stock Android vendor image.
+Use Lenovo's raw `adspso.bin` (or read `dsp` with `edl r dsp private/dsp.img`)
+and a raw stock vendor image:
+
+```sh
+python3 "$DEVICE/tools/extract-fluence.py" --stock-dsp "$PRIVATE/dsp.img" \
+  "$PRIVATE/stock-vendor.img" "$DEVICE/firmware"
+```
+
+For private vendor images already built with Fluence, omit `--stock-dsp` to
+copy and verify the packaged files. Older LineageOS vendor images still need
+the stock inputs. The extractor checks both module hashes and derives the
+exact ACDB 41 recognition record; `--allow-unknown` does not apply to these
+files. Keep the inputs and built vendor images private.
+
 ## 4. Build Android images
 
 ```sh
@@ -154,6 +172,26 @@ dependencies such as kernel modules.
 
 Boots are quiet by default; ADB `logcat` and `dmesg` remain available. For
 on-screen diagnostics, export `THINKSMART_BOOT_CONSOLE=true` before `lunch`.
+
+The installed ADSP listener serves only the two signed Lenovo modules from
+the read-only vendor partition. TinyHAL selects the Fluence topology for
+compatible `VOICE_RECOGNITION` capture on the built-in mic. If the listener
+isn't ready or ADM setup fails, capture uses the raw mic path. Ordinary mic
+capture and `VOICE_COMMUNICATION` do not select this topology.
+
+On the device, `getprop vendor.thinksmart.fluence.ready` confirms listener
+registration. During recognition capture, look for `ThinkSmart Fluence
+enabled` in the kernel log to confirm that the DSP accepted the calibration
+and reported processing enabled. Neither check measures near-end speech
+quality, double-talk, wake-word accuracy, or intercom CVP support.
+
+For an experimental speaker echo cancellation build, export
+`THINKSMART_VOICE_AEC=true` before `lunch` and build `vendorimage`. It runs
+WebRTC only for single-client mono `VOICE_COMMUNICATION` capture with the
+built-in mic and a speaker reference. Ordinary stereo recording, noise
+suppression, and gain control are unchanged. This trial does not advertise an
+app-controlled `AcousticEchoCanceler` effect. Unset the variable to build the
+standard vendor image.
 
 Set the output paths and add Android's host tools to `PATH`:
 

@@ -1,0 +1,640 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Wed, 02 Dec 2026 18:12:58 -0800
+Subject: [PATCH] misc: fastrpc: add a bounded ThinkSmart ADSP listener
+
+Support the secure SMD ADSP channel on ThinkSmart with the translated context
+and bounded reverse file RPCs used by signed OEM Fluence modules. Expose a
+root-only listener node with a fixed operation set; Android additionally
+restricts access to the listener daemon. Keep normal DSP signature checks.
+
+Source: local ThinkSmart View ADSP bring-up.
+Reference: https://github.com/salaman/tsv-lineage/issues/19
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+---
+ drivers/misc/fastrpc.c             | 304 +++++++++++++++++++++++++++----------
+ drivers/misc/thinksmart-listener.h |  25 +++
+ 2 files changed, 253 insertions(+), 76 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index d4fac2c..f403c2e 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -8,6 +8,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/dma-resv.h>
+ #include <linux/idr.h>
++#include <linux/iommu.h>
+ #include <linux/list.h>
+ #include <linux/miscdevice.h>
+ #include <linux/module.h>
+@@ -27,6 +28,7 @@
+ #include <linux/bitops.h>
+ #include <linux/compiler.h>
+ #include <linux/iopoll.h>
++#include <linux/unaligned.h>
+ 
+ #define ADSP_DOMAIN_ID (0)
+ #define MDSP_DOMAIN_ID (1)
+@@ -47,6 +49,7 @@
+  * in the IDL file or FastRPC framework.
+  */
+ #define FASTRPC_MAX_STATIC_HANDLE (20)
++#define TSV_ADSP_LISTENER_HANDLE 3
+ #define FASTRPC_CTXID_MASK GENMASK(15, 8)
+ /* Sequence number occupies bits 63:16 of the ctxid / message context */
+ #define FASTRPC_CTXID_SEQ_SHIFT	16
+@@ -108,6 +111,10 @@
+ 
+ #define FASTRPC_SCALARS(method, in, out) \
+ 		FASTRPC_BUILD_SCALARS(0, method, in, out, 0, 0)
++#define TSV_ADSP_LISTENER_NEXT FASTRPC_SCALARS(4, 2, 2)
++#define TSV_ADSP_DEFAULT_LOOKUP FASTRPC_SCALARS(0, 2, 2)
++
++#include "thinksmart-listener.h"
+ 
+ #define FASTRPC_CREATE_PROCESS_NARGS	6
+ #define FASTRPC_CREATE_STATIC_PROCESS_NARGS	3
+@@ -309,6 +316,7 @@ struct fastrpc_channel_ctx {
+ 	struct rpmsg_device *rpdev;
+ 	struct fastrpc_session_ctx session[FASTRPC_MAX_SESSIONS];
+ 	spinlock_t lock;
++	struct mutex send_lock;
+ 	struct idr ctx_idr;
+ 	struct list_head users;
+ 	struct kref refcount;
+@@ -335,6 +343,13 @@ struct fastrpc_device {
+ };
+ 
+ struct fastrpc_user {
++	bool listener_attached;
++	bool listener_initialized;
++	bool listener_failed;
++	bool listener_default_lookup;
++	bool listener_default_registered;
++	u32 listener_default_handle;
++	u32 listener_previous_ctx;
+ 	struct list_head user;
+ 	struct list_head maps;
+ 	struct list_head pending;
+@@ -518,6 +533,16 @@ static int fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
+ 
+ 	buf = *obuf;
+ 
++	if (buf->dma_addr < 0x80000000ULL || buf->dma_addr > 0xfffffffeULL ||
++	    size > 0xffffffffULL - buf->dma_addr) {
++		dev_err(dev, "FastRPC allocation outside legacy IOVA window\n");
++		fastrpc_buf_free(buf);
++		*obuf = NULL;
++		return -ERANGE;
++	}
++	dev_dbg(dev, "FastRPC translated DMA buffer, sid=%u, iova=%pad\n",
++		fl->sctx->sid, &buf->dma_addr);
++
+ 	if (fl->sctx && fl->sctx->sid)
+ 		buf->dma_addr += fastrpc_sid_offset(fl->cctx, fl->sctx);
+ 
+@@ -539,6 +564,7 @@ static void fastrpc_channel_ctx_free(struct kref *ref)
+ 	cctx = container_of(ref, struct fastrpc_channel_ctx, refcount);
+ 
+ 	idr_destroy(&cctx->ctx_idr);
++	mutex_destroy(&cctx->send_lock);
+ 	kfree(cctx);
+ }
+ 
+@@ -576,6 +602,7 @@ static void fastrpc_user_free(struct kref *ref)
+ 		fastrpc_buf_free(buf);
+ 	}
+ 
++	put_device(fl->sctx->dev);
+ 	fastrpc_channel_ctx_put(fl->cctx);
+ 	mutex_destroy(&fl->mutex);
+ 	kfree(fl);
+@@ -1264,7 +1291,7 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
+ 	msg->client_id = fl->client_id;
+ 	msg->tid = current->pid;
+ 
+-	if (kernel)
++	if (kernel && handle == FASTRPC_INIT_HANDLE)
+ 		msg->client_id = 0;
+ 
+ 	msg->ctx = ctx->ctxid | fl->pd;
+@@ -1272,8 +1299,11 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
+ 	msg->sc = ctx->sc;
+ 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
+ 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
+-	fastrpc_context_get(ctx);
+ 
++	guard(mutex)(&cctx->send_lock);
++	if (!cctx->rpdev)
++		return -EPIPE;
++	fastrpc_context_get(ctx);
+ 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
+ 
+ 	if (ret)
+@@ -1354,13 +1384,18 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ {
+ 	struct fastrpc_invoke_ctx *ctx = NULL;
+ 	struct fastrpc_buf *buf, *b;
++	bool observe = handle == TSV_ADSP_LISTENER_HANDLE &&
++		       sc == TSV_ADSP_LISTENER_NEXT;
++	bool lookup = handle == 0 && sc == TSV_ADSP_DEFAULT_LOOKUP;
++	u64 reply_offset[2];
++	unsigned int i, nr_reply = observe ? 2 : lookup ? 1 : 0;
+ 
+ 	int err = 0;
+ 
+ 	if (!fl->sctx)
+ 		return -EINVAL;
+ 
+-	if (!fl->cctx->rpdev)
++	if (!READ_ONCE(fl->cctx->rpdev))
+ 		return -EPIPE;
+ 
+ 	if (handle == FASTRPC_INIT_HANDLE && !kernel) {
+@@ -1372,17 +1407,27 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 	if (IS_ERR(ctx))
+ 		return PTR_ERR(ctx);
+ 
+-	err = fastrpc_get_args(kernel, ctx);
+-	if (err)
+-		goto bail;
++	/* Lenovo's SMD ABI sends an empty page descriptor for a no-arg call. */
++	if (ctx->nscalars) {
++		err = fastrpc_get_args(kernel, ctx);
++		if (err)
++			goto bail;
++	}
+ 
++	for (i = 0; i < nr_reply; i++) {
++		reply_offset[i] = ctx->rpra[2 + i].buf.pv - (uintptr_t)ctx->buf->virt;
++		if (ctx->msg_sz < args[2 + i].length ||
++		    reply_offset[i] > ctx->msg_sz - args[2 + i].length) {
++			err = -EPROTO;
++			goto bail;
++		}
++	}
+ 	/* make sure that all CPU memory writes are seen by DSP */
+ 	dma_wmb();
+ 	/* Send invoke buffer to remote dsp */
+ 	err = fastrpc_invoke_send(fl->sctx, ctx, kernel, handle);
+ 	if (err)
+ 		goto bail;
+-
+ 	/*
+ 	 * Set message context as polled if the call is for a user PD
+ 	 * dynamic module and user has enabled poll mode.
+@@ -1390,16 +1435,25 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 	if (handle > FASTRPC_MAX_STATIC_HANDLE && fl->pd == USER_PD && fl->poll_mode)
+ 		ctx->is_polled = true;
+ 
+-	err = fastrpc_wait_for_completion(ctx, kernel);
++	/* An idle listener is not a timed-out DSP call. */
++	err = fastrpc_wait_for_completion(ctx, kernel && !observe);
+ 	if (err)
+ 		goto bail;
+ 
+ 	/* make sure that all memory writes by DSP are seen by CPU */
+ 	dma_rmb();
+ 	/* populate all the output buffers with results */
+-	err = fastrpc_put_args(ctx, kernel);
+-	if (err)
+-		goto bail;
++	if (nr_reply) {
++		/* Do not use any DSP-writable pointer or length to copy the reply. */
++		if (!ctx->retval)
++			for (i = 0; i < nr_reply; i++)
++				memcpy((void *)(uintptr_t)args[2 + i].ptr,
++				       ctx->buf->virt + reply_offset[i], args[2 + i].length);
++	} else if (ctx->nscalars) {
++		err = fastrpc_put_args(ctx, kernel);
++		if (err)
++			goto bail;
++	}
+ 
+ 	/* Check the response from remote dsp */
+ 	err = ctx->retval;
+@@ -1407,15 +1461,15 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 		goto bail;
+ 
+ bail:
+-	if (err != -ERESTARTSYS && err != -ETIMEDOUT) {
+-		/* We are done with this compute context */
++	if (observe || (err != -ERESTARTSYS && err != -ETIMEDOUT)) {
++		/* A sent request retains its DSP reference until the response. */
+ 		spin_lock(&fl->lock);
+ 		list_del(&ctx->node);
+ 		spin_unlock(&fl->lock);
+ 		fastrpc_context_put(ctx);
+ 	}
+ 
+-	if (err == -ERESTARTSYS) {
++	if (!observe && err == -ERESTARTSYS) {
+ 		spin_lock(&fl->lock);
+ 		list_for_each_entry_safe(buf, b, &fl->mmaps, node) {
+ 			list_del(&buf->node);
+@@ -1698,8 +1752,9 @@ static struct fastrpc_session_ctx *fastrpc_session_alloc(
+ 		if (!cctx->session[i].used && cctx->session[i].valid) {
+ 			cctx->session[i].used = true;
+ 			session = &cctx->session[i];
+-			/* any non-zero ID will work, session_idx + 1 is the simplest one */
+-			fl->client_id = i + 1;
++			get_device(session->dev);
++			/* The stock SMD client sends its caller's thread group ID. */
++			fl->client_id = current->tgid;
+ 			break;
+ 		}
+ 	}
+@@ -1740,7 +1795,8 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
+ 	struct fastrpc_channel_ctx *cctx = fl->cctx;
+ 	unsigned long flags;
+ 
+-	fastrpc_release_current_dsp_process(fl);
++	if (fl->listener_attached)
++		fastrpc_release_current_dsp_process(fl);
+ 
+ 	spin_lock_irqsave(&cctx->lock, flags);
+ 	list_del(&fl->user);
+@@ -1764,6 +1820,9 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
+ 	fdevice = miscdev_to_fdevice(filp->private_data);
+ 	cctx = fdevice->cctx;
+ 
++	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID))
++		return -EPERM;
++
+ 	fl = kzalloc_obj(*fl);
+ 	if (!fl)
+ 		return -ENOMEM;
+@@ -1783,7 +1842,7 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
+ 
+ 	fl->sctx = fastrpc_session_alloc(fl);
+ 	if (!fl->sctx) {
+-		dev_err(&cctx->rpdev->dev, "No session available\n");
++		pr_debug("ThinkSmart ADSP listener: no session available\n");
+ 		mutex_destroy(&fl->mutex);
+ 		kfree(fl);
+ 		fastrpc_channel_ctx_put(cctx);
+@@ -1855,33 +1914,122 @@ static int fastrpc_init_attach(struct fastrpc_user *fl, int pd)
+ 				       sc, &args[0]);
+ }
+ 
++static int tsv_adsp_next(struct fastrpc_user *fl, u32 previous_ctx, u32 previous_status,
++			 const u8 *response, size_t response_len,
++			 struct tsv_adsp_callback *reply)
++{
++	u32 request[] = { previous_ctx, previous_status, response_len,
++			  sizeof(reply->data) };
++	struct fastrpc_invoke_args args[] = {
++		{ .ptr = (uintptr_t)request, .length = sizeof(request), .fd = -1 },
++		{ .ptr = (uintptr_t)response, .length = response_len, .fd = -1 },
++		{ .ptr = (uintptr_t)reply, .length = offsetof(struct tsv_adsp_callback, data), .fd = -1 },
++		{ .ptr = (uintptr_t)reply->data, .length = sizeof(reply->data), .fd = -1 },
++	};
++	int err;
++
++	err = fastrpc_internal_invoke(fl, true, TSV_ADSP_LISTENER_HANDLE,
++				      TSV_ADSP_LISTENER_NEXT, args);
++	if (!err && (!reply->ctx || reply->len > sizeof(reply->data)))
++		return -EMSGSIZE;
++	return err;
++}
++
++static int tsv_adsp_exchange(struct fastrpc_user *fl, void __user *user)
++{
++	struct tsv_adsp_exchange request;
++	u8 *response = NULL;
++	u32 status;
++	int err;
++
++	if (copy_from_user(&request, user, offsetof(struct tsv_adsp_exchange, callback)))
++		return -EFAULT;
++	if ((!fl->listener_previous_ctx && (request.status || request.response_len)) ||
++	    request.response_len > TSV_ADSP_RESPONSE_CAPACITY ||
++	    (request.status && request.response_len) || request.status > 0xff)
++		return -EINVAL;
++	if (request.response_len) {
++		response = kvmalloc(request.response_len, GFP_KERNEL);
++		if (!response)
++			return -ENOMEM;
++		if (copy_from_user(response, u64_to_user_ptr(request.response), request.response_len)) {
++			kvfree(response);
++			return -EFAULT;
++		}
++	}
++
++	status = fl->listener_previous_ctx ? request.status : U32_MAX;
++	memset(&request.callback, 0, sizeof(request.callback));
++	err = tsv_adsp_next(fl, fl->listener_previous_ctx, status, response,
++			    request.response_len, &request.callback);
++	kvfree(response);
++	if (!err && copy_to_user((u8 __user *)user + offsetof(struct tsv_adsp_exchange, callback),
++				 &request.callback, sizeof(request.callback)))
++		err = -EFAULT;
++	if (err)
++		fl->listener_failed = true;
++	else
++		fl->listener_previous_ctx = request.callback.ctx;
++	return err;
++}
++
+ static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
+ {
+-	struct fastrpc_invoke_args *args = NULL;
+ 	struct fastrpc_invoke inv;
+-	u32 nscalars;
+ 	int err;
+ 
+ 	if (copy_from_user(&inv, argp, sizeof(inv)))
+ 		return -EFAULT;
+ 
+-	/* nscalars is truncated here to max supported value */
+-	nscalars = REMOTE_SCALARS_LENGTH(inv.sc);
+-	if (nscalars) {
+-		args = kzalloc_objs(*args, nscalars);
+-		if (!args)
+-			return -ENOMEM;
++	if (!fl->listener_attached)
++		return -EPERM;
+ 
+-		if (copy_from_user(args, (void __user *)(uintptr_t)inv.args,
+-				   nscalars * sizeof(*args))) {
+-			kfree(args);
+-			return -EFAULT;
+-		}
++	if (inv.handle == 0 && inv.sc == TSV_ADSP_DEFAULT_LOOKUP) {
++		static const char name[] = "adsp_default_listener";
++		u32 request[] = { sizeof(name), 255 };
++		u32 reply[2] = {};
++		char details[255];
++		struct fastrpc_invoke_args args[] = {
++			{ .ptr = (uintptr_t)request, .length = sizeof(request), .fd = -1 },
++			{ .ptr = (uintptr_t)name, .length = sizeof(name), .fd = -1 },
++			{ .ptr = (uintptr_t)reply, .length = sizeof(reply), .fd = -1 },
++			{ .ptr = (uintptr_t)details, .length = sizeof(details), .fd = -1 },
++		};
++
++		if (!fl->listener_initialized || fl->listener_default_lookup || !inv.args)
++			return -EPERM;
++		fl->listener_default_lookup = true;
++		err = fastrpc_internal_invoke(fl, true, 0, inv.sc, args);
++		if (err)
++			return err;
++		if (reply[1] || !reply[0] || reply[0] == U32_MAX ||
++		    reply[0] == FASTRPC_INIT_HANDLE || reply[0] == TSV_ADSP_LISTENER_HANDLE)
++			return -EPROTO;
++		fl->listener_default_handle = reply[0];
++		return put_user(reply[0], (u32 __user *)u64_to_user_ptr(inv.args));
++	}
++
++	if (fl->listener_default_handle && inv.handle == fl->listener_default_handle &&
++	    !inv.sc && !inv.args && !fl->listener_default_registered) {
++		fl->listener_default_handle = 0;
++		err = fastrpc_internal_invoke(fl, true, inv.handle, 0, NULL);
++		fl->listener_default_registered = err == 0;
++		return err;
+ 	}
+ 
+-	err = fastrpc_internal_invoke(fl, false, inv.handle, inv.sc, args);
+-	kfree(args);
++	if (inv.handle != TSV_ADSP_LISTENER_HANDLE)
++		return -EPERM;
++
++	if (inv.sc == TSV_ADSP_LISTENER_NEXT) {
++		if (!fl->listener_default_registered || fl->listener_failed || !inv.args)
++			return -EPERM;
++		return tsv_adsp_exchange(fl, u64_to_user_ptr(inv.args));
++	}
+ 
++	if (inv.args || fl->listener_initialized || inv.sc != FASTRPC_SCALARS(3, 0, 0))
++		return -EPERM;
++	err = fastrpc_internal_invoke(fl, true, inv.handle, inv.sc, NULL);
++	fl->listener_initialized = !err;
+ 	return err;
+ }
+ 
+@@ -2311,12 +2459,23 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
+ 	char __user *argp = (char __user *)arg;
+ 	int err;
+ 
++	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID) || current->tgid != fl->client_id)
++		return -EPERM;
++	if (cmd != FASTRPC_IOCTL_INIT_ATTACH && cmd != FASTRPC_IOCTL_INVOKE)
++		return -ENOTTY;
++	mutex_lock(&fl->mutex);
++	if (cmd == FASTRPC_IOCTL_INIT_ATTACH && fl->listener_attached) {
++		err = -EALREADY;
++		goto unlock;
++	}
++
+ 	switch (cmd) {
+ 	case FASTRPC_IOCTL_INVOKE:
+ 		err = fastrpc_invoke(fl, argp);
+ 		break;
+ 	case FASTRPC_IOCTL_INIT_ATTACH:
+ 		err = fastrpc_init_attach(fl, ROOT_PD);
++		fl->listener_attached = err == 0;
+ 		break;
+ 	case FASTRPC_IOCTL_INIT_ATTACH_SNS:
+ 		err = fastrpc_init_attach(fl, SENSORS_PD);
+@@ -2353,6 +2512,8 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
+ 		break;
+ 	}
+ 
++unlock:
++	mutex_unlock(&fl->mutex);
+ 	return err;
+ }
+ 
+@@ -2368,6 +2529,7 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
+ 	struct fastrpc_channel_ctx *cctx;
+ 	struct fastrpc_session_ctx *sess;
+ 	struct device *dev = &pdev->dev;
++	struct iommu_domain *domain;
+ 	int i, sessions = 0;
+ 	unsigned long flags;
+ 	u32 dma_bits;
+@@ -2382,6 +2544,13 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
+ 	if (of_property_read_u32(dev->of_node, "reg", &sid))
+ 		dev_info(dev, "FastRPC Session ID not specified in DT\n");
+ 
++	domain = iommu_get_domain_for_dev(dev);
++	if (sid != 8 || !domain || !iommu_is_dma_domain(domain) ||
++	    !device_iommu_mapped(dev)) {
++		dev_err(dev, "attach probe: SID 8 requires an active translated IOMMU domain\n");
++		return -ENODEV;
++	}
++
+ 	spin_lock_irqsave(&cctx->lock, flags);
+ 	if (cctx->sesscount >= FASTRPC_MAX_SESSIONS) {
+ 		spin_unlock_irqrestore(&cctx->lock, flags);
+@@ -2452,7 +2621,7 @@ static struct platform_driver fastrpc_cb_driver = {
+ };
+ 
+ static int fastrpc_device_register(struct device *dev, struct fastrpc_channel_ctx *cctx,
+-				   bool is_secured, const char *domain)
++				   bool is_secured)
+ {
+ 	struct fastrpc_device *fdev;
+ 	int err;
+@@ -2464,11 +2633,10 @@ static int fastrpc_device_register(struct device *dev, struct fastrpc_channel_ct
+ 	fdev->secure = is_secured;
+ 	fdev->cctx = cctx;
+ 	fdev->miscdev.minor = MISC_DYNAMIC_MINOR;
++	fdev->miscdev.mode = 0600;
+ 	fdev->miscdev.fops = &fastrpc_fops;
+-	fdev->miscdev.name = devm_kasprintf(dev, GFP_KERNEL, "fastrpc-%s%s",
+-					    domain, is_secured ? "-secure" : "");
+-	if (!fdev->miscdev.name)
+-		return -ENOMEM;
++	/* Android confines this node to the dedicated listener domain. */
++	fdev->miscdev.name = "thinksmart-adsp-listener";
+ 
+ 	err = misc_register(&fdev->miscdev);
+ 	if (!err) {
+@@ -2539,10 +2707,14 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	struct fastrpc_channel_ctx *data;
+ 	int i, err, domain_id = -1, vmcount;
+ 	const char *domain;
+-	bool secure_dsp;
+ 	unsigned int vmids[FASTRPC_MAX_VMIDS];
+ 	const struct fastrpc_soc_data *soc_data;
+ 
++	if (!of_machine_is_compatible("lenovo,cd-18781y") ||
++	    strcmp(rpdev->id.name, "fastrpcsmd-apps-dsp") ||
++	    of_property_read_bool(rdev->of_node, "qcom,non-secure-domain"))
++		return -ENODEV;
++
+ 	soc_data = device_get_match_data(rdev);
+ 
+ 	err = of_property_read_string(rdev->of_node, "label", &domain);
+@@ -2553,7 +2725,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 
+ 	domain_id = fastrpc_get_domain_id(domain);
+ 
+-	if (domain_id < 0) {
++	if (domain_id != ADSP_DOMAIN_ID) {
+ 		dev_info(rdev, "FastRPC Domain %s not supported\n", domain);
+ 		return -EINVAL;
+ 	}
+@@ -2596,39 +2768,11 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 
+ 	}
+ 
+-	secure_dsp = !(of_property_read_bool(rdev->of_node, "qcom,non-secure-domain"));
+-	data->secure = secure_dsp;
++	data->secure = true;
+ 	data->soc_data = soc_data;
+ 	data->poll_mode_supported = soc_data->poll_mode_supported ||
+ 		of_machine_get_match(fastrpc_poll_supported_machines);
+ 
+-	switch (domain_id) {
+-	case ADSP_DOMAIN_ID:
+-	case MDSP_DOMAIN_ID:
+-	case SDSP_DOMAIN_ID:
+-		/* Unsigned PD offloading is only supported on CDSP and GDSP */
+-		data->unsigned_support = false;
+-		err = fastrpc_device_register(rdev, data, secure_dsp, domain);
+-		if (err)
+-			goto err_free_data;
+-		break;
+-	case CDSP_DOMAIN_ID:
+-	case GDSP_DOMAIN_ID:
+-		data->unsigned_support = true;
+-		/* Create both device nodes so that we can allow both Signed and Unsigned PD */
+-		err = fastrpc_device_register(rdev, data, true, domain);
+-		if (err)
+-			goto err_free_data;
+-
+-		err = fastrpc_device_register(rdev, data, false, domain);
+-		if (err)
+-			goto err_deregister_fdev;
+-		break;
+-	default:
+-		err = -EINVAL;
+-		goto err_free_data;
+-	}
+-
+ 	kref_init(&data->refcount);
+ 	atomic_set(&data->ctx_seq, 0);
+ 
+@@ -2637,6 +2781,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	INIT_LIST_HEAD(&data->users);
+ 	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
+ 	spin_lock_init(&data->lock);
++	mutex_init(&data->send_lock);
+ 	idr_init(&data->ctx_idr);
+ 	data->domain_id = domain_id;
+ 	data->rpdev = rpdev;
+@@ -2644,15 +2789,20 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 
+ 	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
+ 	if (err)
+-		goto err_deregister_fdev;
++		goto err_depopulate;
++
++	/* Publish the listener only after its translated context is initialized. */
++	err = fastrpc_device_register(rdev, data, true);
++	if (err)
++		goto err_depopulate;
+ 
+ 	return 0;
+ 
+-err_deregister_fdev:
+-	if (data->fdevice)
+-		misc_deregister(&data->fdevice->miscdev);
+-	if (data->secure_fdevice)
+-		misc_deregister(&data->secure_fdevice->miscdev);
++err_depopulate:
++	of_platform_depopulate(rdev);
++	dev_set_drvdata(rdev, NULL);
++	fastrpc_channel_ctx_put(data);
++	return err;
+ 
+ err_free_data:
+ 	kfree(data);
+@@ -2679,11 +2829,13 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
+ 	unsigned long flags;
+ 
+ 	/* No invocations past this point */
++	mutex_lock(&cctx->send_lock);
+ 	spin_lock_irqsave(&cctx->lock, flags);
+-	cctx->rpdev = NULL;
++	WRITE_ONCE(cctx->rpdev, NULL);
+ 	list_for_each_entry(user, &cctx->users, user)
+ 		fastrpc_notify_users(user);
+ 	spin_unlock_irqrestore(&cctx->lock, flags);
++	mutex_unlock(&cctx->send_lock);
+ 
+ 	if (cctx->fdevice)
+ 		misc_deregister(&cctx->fdevice->miscdev);
+diff --git a/drivers/misc/thinksmart-listener.h b/drivers/misc/thinksmart-listener.h
+new file mode 100644
+index 0000000..343e64a
+--- /dev/null
++++ b/drivers/misc/thinksmart-listener.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef TSV_LISTENER_IO_H
++#define TSV_LISTENER_IO_H
++
++#include <linux/types.h>
++
++#define TSV_ADSP_REQUEST_CAPACITY 256
++#define TSV_ADSP_RESPONSE_CAPACITY (1024 * 1024 + 32)
++
++struct tsv_adsp_callback {
++	__u32 ctx;
++	__u32 handle;
++	__u32 sc;
++	__u32 len;
++	__u8 data[TSV_ADSP_REQUEST_CAPACITY];
++};
++
++struct tsv_adsp_exchange {
++	__aligned_u64 response;
++	__u32 status;
++	__u32 response_len;
++	struct tsv_adsp_callback callback;
++};
++
++#endif
