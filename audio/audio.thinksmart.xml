@@ -53,4 +53,8 @@
         <enable path="capture_on"/>
         <disable path="capture_off"/>
     </stream>
+    <stream type="pcm" dir="out" name="thinksmart voip playback" card="0" device="8"
+            rate="48000" period_size="960" period_count="4"/>
+    <stream type="pcm" dir="in" name="thinksmart voip capture" card="0" device="8"
+            rate="48000" period_size="960" period_count="4"/>
 </audiohal>

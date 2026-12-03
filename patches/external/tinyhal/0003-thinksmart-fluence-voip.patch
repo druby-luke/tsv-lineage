@@ -1,0 +1,381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Wed, 02 Dec 2026 22:49:00 -0800
+Subject: [PATCH] audio: use the ThinkSmart DSP for built-in speakerphone
+
+For mono built-in voice communication, prepare both directions of the
+ThinkSmart VoIP PCM before starting capture. Feed the volume-controlled
+Android speaker mix to the mono downlink, including when playback begins
+before recording. Keep recognition separate and use ordinary PCM when
+the DSP is unavailable or the stream is incompatible.
+
+Source: local ThinkSmart View ADSP bring-up.
+Reference: https://github.com/salaman/tsv-lineage/issues/19
+Base-commit: e2e5a2ecdeb20b99d5f5ad4a3472c96c45faeaa5
+---
+diff --git a/audio/audio_hw.c b/audio/audio_hw.c
+index 9333d0e..24c7d0d 100644
+--- a/audio/audio_hw.c
++++ b/audio/audio_hw.c
+@@ -53,8 +53,11 @@
+ 
+ #include <tinyhal/audio_config.h>
+ 
+-#ifdef TINYHAL_VOICE_AEC
++#if defined(TINYHAL_VOICE_AEC) || defined(TINYHAL_THINKSMART_FLUENCE)
+ #include <stdatomic.h>
++#endif
++
++#ifdef TINYHAL_VOICE_AEC
+ #include "voice_aec.h"
+ #endif
+ 
+@@ -113,6 +116,12 @@ struct audio_device {
+     struct config_mgr *cm;
+ 
+     const struct hw_stream *global_stream;
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    atomic_int mode;
++    atomic_bool voip_capture;
++    pthread_mutex_t voip_lock;
++    struct pcm *voip_playback;
++#endif
+ };
+ 
+ 
+@@ -155,6 +164,9 @@ struct stream_out_pcm {
+     struct stream_out_common common;
+ 
+     struct pcm *pcm;
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    bool voip;
++#endif
+ 
+     uint32_t hw_sample_rate;    /* Actual sample rate of hardware */
+     int hw_channel_count;       /* Actual number of output channels */
+@@ -236,6 +248,8 @@ struct stream_in_pcm {
+ #ifdef TINYHAL_THINKSMART_FLUENCE
+     audio_source_t capture_source;
+     struct mixer_ctl *fluence_switch;
++    bool voip;
++    bool voip_requested;
+ #endif
+ 
+     uint32_t hw_sample_rate;    /* Actual sample rate of hardware */
+@@ -657,6 +671,81 @@ static int do_init_out_common(struct stream_out_common *out,
+  * PCM output stream
+  *********************************************************************/
+ 
++#ifdef TINYHAL_THINKSMART_FLUENCE
++static struct pcm *open_thinksmart_voip_pcm(struct audio_device *adev, bool capture,
++                                           struct pcm_config *config)
++{
++    const char *name = capture ? "thinksmart voip capture" : "thinksmart voip playback";
++    const struct hw_stream *hw = get_named_stream(adev->cm, name);
++
++    if (!hw) {
++        ALOGW("No %s PCM configuration", name);
++        return NULL;
++    }
++
++    *config = (struct pcm_config) {
++        .channels = 1,
++        .rate = hw->rate,
++        .period_size = hw->period_size,
++        .period_count = hw->period_count,
++        .format = PCM_FORMAT_S16_LE,
++    };
++    unsigned int flags = (capture ? PCM_IN : PCM_OUT) | PCM_MONOTONIC | PCM_NORESTART;
++    struct pcm *pcm = pcm_open(hw->card_number, hw->device_number, flags, config);
++    release_stream(hw);
++
++    if (!pcm || !pcm_is_ready(pcm) || (capture ? pcm_start(pcm) : pcm_prepare(pcm)) < 0) {
++        ALOGW("Could not start %s: %s", name, pcm ? pcm_get_error(pcm) : "pcm_open failed");
++        if (pcm)
++            pcm_close(pcm);
++        return NULL;
++    }
++    return pcm;
++}
++
++static bool want_thinksmart_voip_playback(const struct stream_out_pcm *out)
++{
++    const struct audio_device *adev = out->common.dev;
++
++    return atomic_load(&adev->voip_capture) &&
++            atomic_load(&adev->mode) == AUDIO_MODE_IN_COMMUNICATION &&
++            get_current_routes(out->common.hw) == AUDIO_DEVICE_OUT_SPEAKER &&
++            out->common.format == AUDIO_FORMAT_PCM_16_BIT &&
++            out->common.sample_rate == 48000 &&
++            out->common.channel_mask == AUDIO_CHANNEL_OUT_STEREO;
++}
++
++static void pause_thinksmart_voip_playback(struct audio_device *adev)
++{
++    pthread_mutex_lock(&adev->voip_lock);
++    struct pcm *pcm = adev->voip_playback;
++    if (pcm && atomic_load(&adev->voip_capture) && (pcm_stop(pcm) < 0 || pcm_prepare(pcm) < 0)) {
++        ALOGW("Could not pause ThinkSmart VoIP playback: %s", pcm_get_error(pcm));
++        atomic_store(&adev->voip_capture, false);
++    }
++    pthread_mutex_unlock(&adev->voip_lock);
++}
++
++static int write_thinksmart_voip(struct pcm *pcm, const int16_t *stereo, size_t frames)
++{
++    int16_t mono[480];
++
++    while (frames) {
++        const size_t capacity = sizeof(mono) / sizeof(mono[0]);
++        const size_t count = frames < capacity ? frames : capacity;
++
++        for (size_t i = 0; i < count; ++i)
++            mono[i] = ((int32_t)stereo[2 * i] + stereo[2 * i + 1]) / 2;
++        int ret = pcm_write(pcm, mono, count * sizeof(mono[0]));
++        if (ret < 0)
++            return ret;
++        stereo += 2 * count;
++        frames -= count;
++    }
++    return 0;
++}
++#endif
++
+ static unsigned int out_pcm_cfg_period_count(struct stream_out_pcm *out)
+ {
+     if (out->common.hw->period_count != 0) {
+@@ -704,8 +793,16 @@ static void do_out_pcm_standby(struct stream_out_pcm *out)
+             voice_aec_reference_reset(out->common.dev->voice_reference);
+         }
+ #endif
+-        pcm_close(out->pcm);
+-        out->pcm = NULL;
++#ifdef TINYHAL_THINKSMART_FLUENCE
++        if (out->voip) {
++            pause_thinksmart_voip_playback(out->common.dev);
++            out->voip = false;
++        } else
++#endif
++        {
++            pcm_close(out->pcm);
++            out->pcm = NULL;
++        }
+         out->common.standby = true;
+     }
+ 
+@@ -859,11 +956,46 @@ static ssize_t out_pcm_write(struct audio_stream_out *stream, const void *buffer
+      * sure that the driver will accept a write to nowhere
+      */
+     if (get_current_routes(out->common.hw) == 0) {
++#ifdef TINYHAL_THINKSMART_FLUENCE
++        pthread_mutex_lock(&out->common.lock);
++        if (out->voip)
++            do_out_pcm_standby(out);
++        pthread_mutex_unlock(&out->common.lock);
++#endif
+         ALOGV("-out_pcm_write(%p) 0 (no routes)", stream);
+         return 0;
+     }
+ 
+     pthread_mutex_lock(&out->common.lock);
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    if (want_thinksmart_voip_playback(out)) {
++        if (!out->voip)
++            do_out_pcm_standby(out);
++        struct audio_device *adev = out->common.dev;
++        pthread_mutex_lock(&adev->voip_lock);
++        struct pcm *pcm = adev->voip_playback;
++        if (pcm && atomic_load(&adev->voip_capture)) {
++            const size_t frames = bytes / out->common.frame_size;
++            ret = write_thinksmart_voip(pcm, buffer, frames);
++            if (ret < 0) {
++                ALOGW("ThinkSmart VoIP playback failed: %s", pcm_get_error(pcm));
++                atomic_store(&adev->voip_capture, false);
++                out->voip = false;
++                out->common.standby = true;
++            } else {
++                out->voip = true;
++                out->common.standby = false;
++                out->frames_written += frames;
++                get_pcm_timestamp(pcm, out->common.sample_rate, &out->timestamp, true, NULL);
++            }
++            pthread_mutex_unlock(&adev->voip_lock);
++            goto exit;
++        }
++        pthread_mutex_unlock(&adev->voip_lock);
++    }
++    if (out->voip)
++        do_out_pcm_standby(out);
++#endif
+     if (out->common.standby) {
+         ret = start_output_pcm(out);
+         if (ret != 0) {
+@@ -1851,13 +1983,25 @@ static void do_in_pcm_standby(struct stream_in_pcm *in)
+ #endif
+     if (!in->common.standby) {
+ #ifdef TINYHAL_THINKSMART_FLUENCE
++        if (in->voip) {
++            struct audio_device *adev = in->common.dev;
++            pthread_mutex_lock(&adev->voip_lock);
++            atomic_store(&adev->voip_capture, false);
++            pcm_close(in->pcm);
++            in->pcm = NULL;
++            pcm_close(adev->voip_playback);
++            adev->voip_playback = NULL;
++            pthread_mutex_unlock(&adev->voip_lock);
++            in->voip = false;
++        }
+         if (in->fluence_switch) {
+             if (mixer_ctl_set_value(in->fluence_switch, 0, 0) != 0)
+                 ALOGW("Could not clear ThinkSmart Fluence mode");
+             in->fluence_switch = NULL;
+         }
+ #endif
+-        pcm_close(in->pcm);
++        if (in->pcm)
++            pcm_close(in->pcm);
+         in->pcm = NULL;
+     }
+ 
+@@ -1956,6 +2100,46 @@ static int start_pcm_input_stream(struct stream_in_pcm *in)
+ {
+     int ret = 0;
+ 
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    struct audio_device *adev = in->common.dev;
++    const bool voip = in->common.hw &&
++            in->capture_source == AUDIO_SOURCE_VOICE_COMMUNICATION &&
++            atomic_load(&adev->mode) == AUDIO_MODE_IN_COMMUNICATION &&
++            get_current_routes(in->common.hw) == AUDIO_DEVICE_IN_BUILTIN_MIC &&
++            in->common.format == AUDIO_FORMAT_PCM_16_BIT &&
++            in->common.channel_mask == AUDIO_CHANNEL_IN_MONO &&
++            in->common.sample_rate == 48000;
++    const bool playback_failed = in->voip && !atomic_load(&adev->voip_capture);
++
++    if (!in->common.standby && (in->voip_requested != voip || playback_failed))
++        do_in_pcm_standby(in);
++    if (in->common.standby) {
++        in->voip_requested = voip;
++        if (voip && !playback_failed &&
++            property_get_bool("vendor.thinksmart.fluence.ready", false)) {
++            struct pcm_config config;
++            pthread_mutex_lock(&adev->voip_lock);
++            if (!adev->voip_playback) {
++                /* The capture trigger requires the speaker backend even before the app writes. */
++                struct pcm *playback = open_thinksmart_voip_pcm(adev, false, &config);
++                if (playback) {
++                    in->pcm = open_thinksmart_voip_pcm(adev, true, &config);
++                    if (in->pcm) {
++                        adev->voip_playback = playback;
++                        in_pcm_fill_params(in, &config);
++                        in->voip = true;
++                        in->common.standby = false;
++                        atomic_store(&adev->voip_capture, true);
++                        pthread_mutex_unlock(&adev->voip_lock);
++                        return 0;
++                    }
++                    pcm_close(playback);
++                }
++            }
++            pthread_mutex_unlock(&adev->voip_lock);
++        }
++    }
++#endif
+     if (in->common.standby) {
+         ret = do_open_pcm_input(in);
+         if (ret == 0) {
+@@ -1979,7 +2163,9 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
+ #ifdef TINYHAL_THINKSMART_FLUENCE
+     if (new_source != in->capture_source &&
+             (new_source == AUDIO_SOURCE_VOICE_RECOGNITION ||
+-             in->capture_source == AUDIO_SOURCE_VOICE_RECOGNITION))
++             in->capture_source == AUDIO_SOURCE_VOICE_RECOGNITION ||
++             new_source == AUDIO_SOURCE_VOICE_COMMUNICATION ||
++             in->capture_source == AUDIO_SOURCE_VOICE_COMMUNICATION))
+         do_in_pcm_standby(in);
+ #endif
+     if (!in->common.standby) {
+@@ -2083,11 +2269,25 @@ static ssize_t do_in_pcm_read(struct audio_stream_in *stream, void *buffer,
+     } else {
+         ret = pcm_read(in->pcm, buffer, bytes);
+     }
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    if (ret < 0 && in->voip) {
++        ALOGW("ThinkSmart VoIP capture failed: %s", pcm_get_error(in->pcm));
++        do_in_pcm_standby(in);
++        ret = do_open_pcm_input(in);
++        if (ret < 0)
++            goto exit;
++        in->common.standby = false;
++        ret = pcm_read(in->pcm, buffer, bytes);
++    }
++#endif
+ 
+     if (ret >= 0) {
+ #ifdef TINYHAL_VOICE_AEC
+         struct audio_device *adev = in->common.dev;
+         if (adev->voice_reference != NULL && in->aec_voice_track && !adev->mic_mute &&
++#ifdef TINYHAL_THINKSMART_FLUENCE
++            !in->voip &&
++#endif
+             in->common.format == AUDIO_FORMAT_PCM_16_BIT &&
+             in->common.channel_mask == AUDIO_CHANNEL_IN_MONO &&
+             in->common.sample_rate == VOICE_AEC_RATE && in->hw_sample_rate == VOICE_AEC_RATE &&
+@@ -2227,6 +2427,10 @@ static int in_pcm_set_parameters(struct audio_stream *stream, const char *kvpair
+         if (in->common.devices != new_routing) {
+             voice_aec_reset(&in->voice_aec);
+         }
++#endif
++#ifdef TINYHAL_THINKSMART_FLUENCE
++        if (in->voip && new_routing != AUDIO_DEVICE_IN_BUILTIN_MIC)
++            do_in_pcm_standby(in);
+ #endif
+         in->common.devices = new_routing;
+ 
+@@ -2546,6 +2750,10 @@ static int adev_set_master_volume(struct audio_hw_device *dev, float volume)
+ 
+ static int adev_set_mode(struct audio_hw_device *dev, audio_mode_t mode)
+ {
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    struct audio_device *adev = (struct audio_device *)dev;
++    atomic_store(&adev->mode, mode);
++#endif
+     return 0;
+ }
+ 
+@@ -2594,6 +2802,9 @@ static int adev_close(hw_device_t *device)
+ #ifdef TINYHAL_VOICE_AEC
+     voice_aec_reference_destroy(adev->voice_reference);
+ #endif
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    pthread_mutex_destroy(&adev->voip_lock);
++#endif
+ 
+     free(device);
+     return 0;
+@@ -2615,6 +2826,10 @@ static int adev_open(const hw_module_t *module, const char *name,
+     if (!adev) {
+         return -ENOMEM;
+     }
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    atomic_init(&adev->mode, AUDIO_MODE_NORMAL);
++    atomic_init(&adev->voip_capture, false);
++#endif
+ 
+     adev->hw_device.common.tag = HARDWARE_DEVICE_TAG;
+     adev->hw_device.common.version = AUDIO_DEVICE_API_VERSION_2_0;
+@@ -2646,6 +2861,14 @@ static int adev_open(const hw_module_t *module, const char *name,
+         ALOGE("Failed to open config file %s (%d)", file_name, ret);
+         goto fail;
+     }
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    ret = pthread_mutex_init(&adev->voip_lock, NULL);
++    if (ret) {
++        ALOGE("Could not initialize ThinkSmart VoIP lock: %s", strerror(ret));
++        ret = -ret;
++        goto fail;
++    }
++#endif
+ 
+     adev->global_stream = get_named_stream(adev->cm, "global");
+ 

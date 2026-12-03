@@ -1,0 +1,1755 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Wed, 02 Dec 2026 22:29:54 -0800
+Subject: [PATCH] ASoC: qcom: add ThinkSmart full-duplex voice PCM
+
+Add a board-scoped 48 kHz mono PCM using the ADSP's full-control MVM,
+CVS and CVP services. Keep the existing modem frontends and share the
+physical TERT TX and QUAT RX AFE backends through DPCM. The PCM does
+not change the codec MIC mux or speaker gain controls.
+
+Both PCM directions must be prepared before capture START. Capture
+owns the voice session so playback alone cannot run the mic. The
+playback PCM can start in either order; its idle input is silence.
+Discard uplink during setup, require CVP Fluence readback and valid
+OOB events in both directions, and report a transport stall as XRUN.
+DSP-visible pages are freed only after their owners acknowledge
+teardown and unmap; retain uncertain mappings rather than reuse them.
+
+Use the Lenovo factory ACDB 43/14 speakerphone tables, verified by
+SHA-256 before registration. The four raw .bin tables and three .cols
+files are requested from thinksmart/fluence/voip-*. Use the factory TX
+topology 0x10f74 and the June 2 LineageOS 15.1 RX topology 0x10f8b:
+on this DSP, the factory RX topology NONE rejects Fluence readback.
+Keep the factory calibration unchanged. No experiment switch is required.
+
+Source: Lenovo CD-18781Y 201218.2018 OSS voice APR protocol and local
+        ThinkSmart June 2 LineageOS 15.1 APR/RTAC observations.
+Reference: https://github.com/salaman/tsv-lineage/issues/19
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+---
+ .../boot/dts/qcom/apq8053-lenovo-cd-18781y.dts     |   11 +-
+ include/dt-bindings/sound/qcom,q6voice.h           |    1 +
+ sound/soc/qcom/Kconfig                             |    1 +
+ sound/soc/qcom/qdsp6/Makefile                      |    1 +
+ sound/soc/qcom/qdsp6/q6voice-common.c              |  117 +-
+ sound/soc/qcom/qdsp6/q6voice-common.h              |   12 +
+ .../qdsp6/{q6voice-dai.c => q6voice-dai-main.c}    |  132 ++-
+ sound/soc/qcom/qdsp6/q6voice-voip.c                | 1227 ++++++++++++++++++++
+ sound/soc/qcom/qdsp6/q6voice-voip.h                |   18 +
+ 9 files changed, 1505 insertions(+), 15 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts b/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
+index 66e4044..4829c96 100644
+--- a/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
++++ b/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
+@@ -508,7 +508,9 @@
+ 		"DMIC1", "MIC BIAS Internal1",
+ 		"DMIC1", "Digital Mic1",
+ 		"DMIC2", "MIC BIAS Internal1",
+-		"DMIC2", "Digital Mic2";
++		"DMIC2", "Digital Mic2",
++		"QUAT_MI2S_RX", "ThinkSmart VoIP Playback",
++		"ThinkSmart VoIP Capture", "TERT_MI2S_TX";
+ 
+ 	aux-devices = <&speaker_amp>;
+ 
+@@ -528,6 +530,13 @@
+ 			sound-dai = <&speaker_amp>;
+ 		};
+ 	};
++
++	voip-dai-link {
++		link-name = "ThinkSmart VoIP";
++		cpu {
++			sound-dai = <&q6voicedai Q6VOICE_THINKSMART_VOIP>;
++		};
++	};
+ };
+ 
+ &q6afedai {
+diff --git a/include/dt-bindings/sound/qcom,q6voice.h b/include/dt-bindings/sound/qcom,q6voice.h
+index 825bf7d..0ba4f26 100644
+--- a/include/dt-bindings/sound/qcom,q6voice.h
++++ b/include/dt-bindings/sound/qcom,q6voice.h
+@@ -4,5 +4,6 @@
+ 
+ #define	CS_VOICE        0
+ #define	VOICEMMODE1     1
++#define	Q6VOICE_THINKSMART_VOIP	2
+ 
+ #endif /* __DT_BINDINGS_Q6_VOICE_H__ */
+diff --git a/sound/soc/qcom/Kconfig b/sound/soc/qcom/Kconfig
+index 63a7ef1..7d10302 100644
+--- a/sound/soc/qcom/Kconfig
++++ b/sound/soc/qcom/Kconfig
+@@ -158,6 +158,7 @@ config SND_SOC_QDSP6
+ 
+ config SND_SOC_QDSP6_Q6VOICE_DAI
+ 	tristate
++	select CRYPTO_LIB_SHA256
+ 
+ config SND_SOC_QDSP6_Q6VOICE
+ 	tristate "QDSP6 Q6Voice audio driver"
+diff --git a/sound/soc/qcom/qdsp6/Makefile b/sound/soc/qcom/qdsp6/Makefile
+index 940b9ec..edc15a2 100644
+--- a/sound/soc/qcom/qdsp6/Makefile
++++ b/sound/soc/qcom/qdsp6/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ snd-q6dsp-common-y := q6dsp-common.o q6dsp-lpass-ports.o q6dsp-lpass-clocks.o
+ snd-q6apm-y := q6apm.o audioreach.o topology.o
++q6voice-dai-y := q6voice-dai-main.o q6voice-voip.o
+ 
+ obj-$(CONFIG_SND_SOC_QDSP6_COMMON) += snd-q6dsp-common.o
+ obj-$(CONFIG_SND_SOC_QDSP6_CORE) += q6core.o
+diff --git a/sound/soc/qcom/qdsp6/q6voice-common.c b/sound/soc/qcom/qdsp6/q6voice-common.c
+index e0a5e4e..06fbaa7 100644
+--- a/sound/soc/qcom/qdsp6/q6voice-common.c
++++ b/sound/soc/qcom/qdsp6/q6voice-common.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2020, Stephan Gerhold
+ 
+ #include <linux/module.h>
++#include <linux/rcupdate.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/soc/qcom/apr.h>
+@@ -24,6 +25,115 @@ struct q6voice_service {
+ static DEFINE_SPINLOCK(q6voice_services_lock);
+ static struct q6voice_service *q6voice_services[Q6VOICE_SERVICE_COUNT] = {0};
+ 
++static struct q6voice_voip_client __rcu *voip_client;
++static unsigned int voip_generation;
++static bool voip_poisoned;
++
++int q6voice_voip_register(struct q6voice_voip_client *client)
++{
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&q6voice_services_lock, flags);
++	if (voip_poisoned)
++		ret = -EIO;
++	else if (rcu_access_pointer(voip_client))
++		ret = -EBUSY;
++	else
++		rcu_assign_pointer(voip_client, client);
++	spin_unlock_irqrestore(&q6voice_services_lock, flags);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(q6voice_voip_register);
++
++void q6voice_voip_unregister(struct q6voice_voip_client *client, bool poisoned)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&q6voice_services_lock, flags);
++	if (rcu_access_pointer(voip_client) == client) {
++		/* Do not let a rebind reuse a session whose teardown failed. */
++		if (poisoned) {
++			__module_get(THIS_MODULE);
++			voip_poisoned = true;
++		}
++		RCU_INIT_POINTER(voip_client, NULL);
++	}
++	spin_unlock_irqrestore(&q6voice_services_lock, flags);
++	synchronize_rcu();
++}
++EXPORT_SYMBOL_GPL(q6voice_voip_unregister);
++
++int q6voice_voip_generation(unsigned int *generation)
++{
++	unsigned long flags;
++	int ret = 0;
++	int i;
++
++	spin_lock_irqsave(&q6voice_services_lock, flags);
++	for (i = 0; i < Q6VOICE_SERVICE_COUNT; i++) {
++		if (!q6voice_services[i]) {
++			ret = -ENODEV;
++			break;
++		}
++	}
++	if (!ret)
++		*generation = voip_generation;
++	spin_unlock_irqrestore(&q6voice_services_lock, flags);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(q6voice_voip_generation);
++
++int q6voice_voip_send(enum q6voice_service_type type, unsigned int generation,
++		    struct apr_hdr *hdr)
++{
++	struct q6voice_service *svc;
++	unsigned long flags;
++	int ret = -ENODEV;
++
++	if (type >= Q6VOICE_SERVICE_COUNT)
++		return -EINVAL;
++
++	spin_lock_irqsave(&q6voice_services_lock, flags);
++	svc = q6voice_services[type];
++	if (svc && generation == voip_generation) {
++		hdr->src_port = Q6VOICE_PATH_VOIP;
++		ret = apr_send_pkt(svc->adev, (struct apr_pkt *)hdr);
++	}
++	spin_unlock_irqrestore(&q6voice_services_lock, flags);
++
++	return ret < 0 ? ret : 0;
++}
++EXPORT_SYMBOL_GPL(q6voice_voip_send);
++
++static bool q6voice_voip_receive(struct apr_device *adev,
++				 const struct apr_resp_pkt *data)
++{
++	struct q6voice_voip_client *client;
++	unsigned int generation;
++	unsigned long flags;
++	int i;
++
++	rcu_read_lock();
++	client = rcu_dereference(voip_client);
++	if (client) {
++		spin_lock_irqsave(&q6voice_services_lock, flags);
++		for (i = 0; i < Q6VOICE_SERVICE_COUNT; i++)
++			if (q6voice_services[i] && q6voice_services[i]->adev == adev)
++				break;
++		generation = voip_generation;
++		spin_unlock_irqrestore(&q6voice_services_lock, flags);
++
++		if (i < Q6VOICE_SERVICE_COUNT)
++			client->receive(client, i, generation, data);
++	}
++	rcu_read_unlock();
++
++	return !!client;
++}
++
+ int q6voice_common_probe(struct apr_device *adev, enum q6voice_service_type type)
+ {
+ 	struct device *dev = &adev->dev;
+@@ -60,8 +170,10 @@ void q6voice_common_remove(struct apr_device *adev)
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&q6voice_services_lock, flags);
+-	if (q6voice_services[type] == svc)
++	if (q6voice_services[type] == svc) {
+ 		q6voice_services[type] = NULL;
++		voip_generation++;
++	}
+ 	spin_unlock_irqrestore(&q6voice_services_lock, flags);
+ 
+ 	/* TODO: Should probably free up sessions here??? */
+@@ -204,6 +316,9 @@ int q6voice_common_callback(struct apr_device *adev, const struct apr_resp_pkt *
+ 	struct q6voice_session *s;
+ 	unsigned long flags;
+ 
++	if (data->hdr.dest_port == Q6VOICE_PATH_VOIP && q6voice_voip_receive(adev, data))
++		return 0;
++
+ 	dev_dbg(dev, "callback: %#x\n", data->hdr.opcode);
+ 
+ 	if (data->hdr.dest_port >= Q6VOICE_PATH_COUNT) {
+diff --git a/sound/soc/qcom/qdsp6/q6voice-common.h b/sound/soc/qcom/qdsp6/q6voice-common.h
+index 48735a9..0ecaf7b 100644
+--- a/sound/soc/qcom/qdsp6/q6voice-common.h
++++ b/sound/soc/qcom/qdsp6/q6voice-common.h
+@@ -41,4 +41,16 @@ struct q6voice_session *q6voice_session_create(enum q6voice_service_type type,
+ 					       struct apr_hdr *hdr);
+ void q6voice_session_release(struct q6voice_session *s);
+ 
++struct q6voice_voip_client {
++	void (*receive)(struct q6voice_voip_client *client,
++			enum q6voice_service_type type, unsigned int generation,
++			const struct apr_resp_pkt *data);
++};
++
++int q6voice_voip_register(struct q6voice_voip_client *client);
++void q6voice_voip_unregister(struct q6voice_voip_client *client, bool poisoned);
++int q6voice_voip_generation(unsigned int *generation);
++int q6voice_voip_send(enum q6voice_service_type type, unsigned int generation,
++		    struct apr_hdr *hdr);
++
+ #endif /*_Q6_VOICE_COMMON_H */
+diff --git a/sound/soc/qcom/qdsp6/q6voice-dai.c b/sound/soc/qcom/qdsp6/q6voice-dai-main.c
+similarity index 77%
+rename from sound/soc/qcom/qdsp6/q6voice-dai.c
+rename to sound/soc/qcom/qdsp6/q6voice-dai-main.c
+index b90905f..3a3c744 100644
+--- a/sound/soc/qcom/qdsp6/q6voice-dai.c
++++ b/sound/soc/qcom/qdsp6/q6voice-dai-main.c
+@@ -3,14 +3,26 @@
+ // Copyright (c) 2020, Stephan Gerhold
+ 
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <sound/soc.h>
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <dt-bindings/sound/qcom,q6voice.h>
+ #include "q6voice.h"
++#include "q6voice-voip.h"
+ 
+ #define DRV_NAME	"q6voice-dai"
+ 
++struct q6voice_dai_data {
++	struct q6voice *modem;
++	struct q6voice_voip *voip;
++};
++
++static bool q6voice_is_voip(struct snd_soc_pcm_runtime *rtd)
++{
++	return snd_soc_rtd_to_cpu(rtd, 0)->id == Q6VOICE_THINKSMART_VOIP;
++}
++
+ static enum q6voice_path_type q6voice_get_path(unsigned int dai_id)
+ {
+ 	switch (dai_id) {
+@@ -26,7 +38,8 @@ static enum q6voice_path_type q6voice_get_path(unsigned int dai_id)
+ static int q6voice_dai_startup(struct snd_pcm_substream *substream,
+ 			       struct snd_soc_dai *dai)
+ {
+-	struct q6voice *v = snd_soc_dai_get_drvdata(dai);
++	struct q6voice_dai_data *data = snd_soc_dai_get_drvdata(dai);
++	struct q6voice *v = data->modem;
+ 	enum q6voice_path_type path = q6voice_get_path(dai->driver->id);
+ 
+ 	if (path == Q6VOICE_PATH_COUNT) {
+@@ -40,7 +53,8 @@ static int q6voice_dai_startup(struct snd_pcm_substream *substream,
+ static void q6voice_dai_shutdown(struct snd_pcm_substream *substream,
+ 				 struct snd_soc_dai *dai)
+ {
+-	struct q6voice *v = snd_soc_dai_get_drvdata(dai);
++	struct q6voice_dai_data *data = snd_soc_dai_get_drvdata(dai);
++	struct q6voice *v = data->modem;
+ 	enum q6voice_path_type path = q6voice_get_path(dai->driver->id);
+ 
+ 	if (path == Q6VOICE_PATH_COUNT) {
+@@ -56,6 +70,16 @@ static struct snd_soc_dai_ops q6voice_dai_ops = {
+ 	.shutdown = q6voice_dai_shutdown,
+ };
+ 
++#define THINKSMART_VOIP_STREAM(_name) {					\
++	.stream_name = _name,						\
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,				\
++	.rates = SNDRV_PCM_RATE_48000,					\
++	.rate_min = 48000,						\
++	.rate_max = 48000,						\
++	.channels_min = 1,						\
++	.channels_max = 1,						\
++}
++
+ static struct snd_soc_dai_driver q6voice_dais[] = {
+ 	{
+ 		.id = CS_VOICE,
+@@ -104,6 +128,12 @@ static struct snd_soc_dai_driver q6voice_dais[] = {
+ 		},
+ 		.ops = &q6voice_dai_ops,
+ 	},
++	{
++		.id = Q6VOICE_THINKSMART_VOIP,
++		.name = "ThinkSmart VoIP",
++		.playback = THINKSMART_VOIP_STREAM("ThinkSmart VoIP Playback"),
++		.capture = THINKSMART_VOIP_STREAM("ThinkSmart VoIP Capture"),
++	},
+ };
+ 
+ /* FIXME: Use codec2codec instead */
+@@ -120,17 +150,78 @@ static struct snd_pcm_hardware q6voice_dai_hardware = {
+ static int q6voice_dai_open(struct snd_soc_component *component,
+ 			    struct snd_pcm_substream *substream)
+ {
++	struct q6voice_dai_data *data = snd_soc_component_get_drvdata(component);
++
++	if (q6voice_is_voip(snd_soc_substream_to_rtd(substream)))
++		return q6voice_voip_open(data->voip, substream);
+ 	substream->runtime->hw = q6voice_dai_hardware;
+ 	return 0;
+ }
+ 
++static int q6voice_dai_pcm_new(struct snd_soc_component *component,
++			       struct snd_soc_pcm_runtime *rtd)
++{
++	struct q6voice_dai_data *data = snd_soc_component_get_drvdata(component);
++
++	return q6voice_is_voip(rtd) ? q6voice_voip_pcm_new(data->voip, rtd) : 0;
++}
++
++static void q6voice_dai_pcm_free(struct snd_soc_component *component, struct snd_pcm *pcm)
++{
++	struct q6voice_dai_data *data = snd_soc_component_get_drvdata(component);
++
++	if (q6voice_is_voip(pcm->private_data))
++		q6voice_voip_pcm_free(data->voip);
++}
++
++static int q6voice_dai_prepare(struct snd_soc_component *component,
++			       struct snd_pcm_substream *substream)
++{
++	struct q6voice_dai_data *data = snd_soc_component_get_drvdata(component);
++
++	if (q6voice_is_voip(snd_soc_substream_to_rtd(substream)))
++		return q6voice_voip_prepare(data->voip, substream);
++	return 0;
++}
++
++static int q6voice_dai_hw_free(struct snd_soc_component *component,
++			       struct snd_pcm_substream *substream)
++{
++	struct q6voice_dai_data *data = snd_soc_component_get_drvdata(component);
++
++	if (q6voice_is_voip(snd_soc_substream_to_rtd(substream)))
++		return q6voice_voip_hw_free(data->voip, substream);
++	return 0;
++}
++
++static int q6voice_dai_trigger(struct snd_soc_component *component,
++			       struct snd_pcm_substream *substream, int cmd)
++{
++	struct q6voice_dai_data *data = snd_soc_component_get_drvdata(component);
++
++	if (q6voice_is_voip(snd_soc_substream_to_rtd(substream)))
++		return q6voice_voip_trigger(data->voip, substream, cmd);
++	return 0;
++}
++
++static snd_pcm_uframes_t q6voice_dai_pointer(struct snd_soc_component *component,
++					    struct snd_pcm_substream *substream)
++{
++	struct q6voice_dai_data *data = snd_soc_component_get_drvdata(component);
++
++	if (q6voice_is_voip(snd_soc_substream_to_rtd(substream)))
++		return q6voice_voip_pointer(data->voip, substream);
++	return 0;
++}
++
+ static int q6voice_get_mixer(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol, bool capture)
+ {
+ 	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_to_dapm(kcontrol);
+ 	struct snd_soc_component *c = snd_soc_dapm_to_component(dapm);
+ 	struct soc_mixer_control *mc =
+ 		(struct soc_mixer_control *)kcontrol->private_value;
+-	struct q6voice *v = snd_soc_component_get_drvdata(c);
++	struct q6voice_dai_data *data = snd_soc_component_get_drvdata(c);
++	struct q6voice *v = data->modem;
+ 	enum q6voice_path_type path = q6voice_get_path(mc->shift);
+ 
+ 	if (path == Q6VOICE_PATH_COUNT) {
+@@ -149,7 +240,8 @@ static int q6voice_put_mixer(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_
+ 	struct snd_soc_component *c = snd_soc_dapm_to_component(dapm);
+ 	struct soc_mixer_control *mc =
+ 		(struct soc_mixer_control *)kcontrol->private_value;
+-	struct q6voice *v = snd_soc_component_get_drvdata(c);
++	struct q6voice_dai_data *data = snd_soc_component_get_drvdata(c);
++	struct q6voice *v = data->modem;
+ 	bool val = !!ucontrol->value.integer.value[0];
+ 	enum q6voice_path_type path = q6voice_get_path(mc->shift);
+ 
+@@ -325,6 +417,12 @@ static int q6voice_reg_write(struct snd_soc_component *component,
+ static const struct snd_soc_component_driver q6voice_dai_component = {
+ 	.name = DRV_NAME,
+ 	.open = q6voice_dai_open,
++	.pcm_new = q6voice_dai_pcm_new,
++	.pcm_free = q6voice_dai_pcm_free,
++	.prepare = q6voice_dai_prepare,
++	.hw_free = q6voice_dai_hw_free,
++	.trigger = q6voice_dai_trigger,
++	.pointer = q6voice_dai_pointer,
+ 
+ 	.dapm_widgets = q6voice_dapm_widgets,
+ 	.num_dapm_widgets = ARRAY_SIZE(q6voice_dapm_widgets),
+@@ -340,17 +438,25 @@ static const struct snd_soc_component_driver q6voice_dai_component = {
+ static int q6voice_dai_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+-	struct q6voice *v;
+-
+-	v = q6voice_create(dev);
+-	if (IS_ERR(v))
+-		return PTR_ERR(v);
+-
+-	dev_set_drvdata(dev, v);
++	struct q6voice_dai_data *data;
++	unsigned int num_dais = ARRAY_SIZE(q6voice_dais) - 1;
++
++	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++	data->modem = q6voice_create(dev);
++	if (IS_ERR(data->modem))
++		return PTR_ERR(data->modem);
++	if (of_machine_is_compatible("lenovo,cd-18781y")) {
++		data->voip = q6voice_voip_create(dev);
++		if (IS_ERR(data->voip))
++			return PTR_ERR(data->voip);
++		num_dais++;
++	}
++	dev_set_drvdata(dev, data);
+ 
+ 	return devm_snd_soc_register_component(dev, &q6voice_dai_component,
+-					       q6voice_dais,
+-					       ARRAY_SIZE(q6voice_dais));
++					       q6voice_dais, num_dais);
+ }
+ 
+ static const struct of_device_id q6voice_dai_device_id[] = {
+diff --git a/sound/soc/qcom/qdsp6/q6voice-voip.c b/sound/soc/qcom/qdsp6/q6voice-voip.c
+new file mode 100644
+index 0000000..25d6b07
+--- /dev/null
++++ b/sound/soc/qcom/qdsp6/q6voice-voip.c
+@@ -0,0 +1,1227 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <crypto/sha2.h>
++#include <linux/completion.h>
++#include <linux/dma-mapping.h>
++#include <linux/firmware.h>
++#include <linux/hex.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++#include "q6voice-common.h"
++#include "q6voice-voip.h"
++
++#define VOIP_NAME		"ThinkSmart VoIP"
++#define VOIP_PERIOD_FRAMES	960
++#define VOIP_PERIOD_BYTES	(VOIP_PERIOD_FRAMES * sizeof(s16))
++#define VOIP_RATE		48000
++#define VOIP_PAGE		4096
++#define VOIP_READBACK_SIZE	SZ_32K
++#define VOIP_COLS_MAX		324
++#define VOIP_CMD_TIMEOUT	msecs_to_jiffies(300)
++#define VOIP_IO_TIMEOUT		msecs_to_jiffies(500)
++#define VOIP_DUPLEX_TIMEOUT	msecs_to_jiffies(2000)
++
++#define VSS_DESTROY			0x0001003c
++#define VSS_MVM_CREATE			0x000110fe
++#define VSS_MVM_ATTACH_STREAM		0x0001123c
++#define VSS_MVM_DETACH_STREAM		0x0001123d
++#define VSS_MVM_ATTACH_CVP		0x0001123e
++#define VSS_MVM_DETACH_CVP		0x0001123f
++#define VSS_MVM_START			0x00011190
++#define VSS_MVM_STOP			0x00011192
++#define VSS_MVM_TTY_MODE		0x00011196
++#define VSS_MVM_MAP			0x00011334
++#define VSS_MVM_MAP_RSP			0x00011336
++#define VSS_MVM_UNMAP			0x00011337
++#define VSS_MVM_CAL_NETWORK		0x0001137a
++#define VSS_MVM_CAL_MEDIA		0x0001137b
++#define VSS_MVM_VOICE_TIMING		0x000111e0
++#define VSS_CVS_CREATE			0x000110f7
++#define VSS_CVS_MEDIA			0x00011186
++#define VSS_CVS_MUTE			0x0001138b
++#define VSS_CVS_EXCHANGE_MODE		0x0001136a
++#define VSS_CVS_EXCHANGE_CONFIG		0x0001136b
++#define VSS_CVS_ENC_READY		0x0001136c
++#define VSS_CVS_ENC_CONSUMED		0x0001136d
++#define VSS_CVS_DEC_REQUEST		0x0001136e
++#define VSS_CVS_DEC_READY		0x0001136f
++#define VSS_CVP_CREATE			0x00013169
++#define VSS_CVP_CHANNELS		0x00013199
++#define VSS_CVP_COMMIT			0x00013198
++#define VSS_CVP_ENABLE			0x000100c6
++#define VSS_CVP_DISABLE			0x000110e1
++#define VSS_CVP_GET			0x0001133e
++#define VSS_CVP_GET_RSP			0x00011008
++#define VSS_MEDIA_PCM_48K		0x00010fd6
++#define VSS_NETWORK_NONE		0x0001135e
++#define VSS_NETWORK_VOIP		0x00011362
++#define VSS_TX_PORT			0x1005
++#define VSS_RX_PORT			0x1006
++#define VSS_TX_FLUENCE			0x00010f74
++#define VSS_RX_SPEAKER			0x00010f8b
++#define VSS_EC_INTERNAL			0x00010f7c
++#define VSS_FLUENCE_MODULE		0x00010f0a
++#define VSS_FLUENCE_ENABLE		0x00010e00
++
++struct voip_addr {
++	__le32 low;
++	__le32 high;
++} __packed;
++
++struct voip_region {
++	struct voip_addr addr;
++	__le32 size;
++} __packed;
++
++struct voip_map_table {
++	struct voip_region next;
++	struct voip_region block;
++} __packed;
++
++struct voip_map_cmd {
++	struct voip_region table;
++	u8 cached;
++	__le16 line_size;
++	__le32 access;
++	__le32 page_size;
++	u8 min_width;
++	u8 max_width;
++} __packed;
++
++struct voip_cvs_create {
++	__le16 direction;
++	__le32 encoder;
++	__le32 decoder;
++	__le32 network;
++	char name[20];
++} __packed;
++
++struct voip_cvp_create {
++	__le16 direction;
++	__le16 tx_port;
++	__le32 tx_topology;
++	__le16 rx_port;
++	__le32 rx_topology;
++	__le32 profile;
++	__le32 ec_mode;
++	__le16 ec_port;
++	char name[20];
++} __packed;
++
++struct voip_cvs_config {
++	__le32 handle;
++	struct voip_region encoder;
++	struct voip_region decoder;
++} __packed;
++
++struct voip_cvp_get {
++	__le32 handle;
++	struct voip_addr addr;
++	__le16 size;
++	__le32 module;
++	__le32 param;
++} __packed;
++
++struct voip_cal_cmd {
++	__le32 handle;
++	struct voip_region region;
++	u8 columns[VOIP_COLS_MAX];
++} __packed;
++
++struct voip_frame {
++	__le32 timestamp;
++	__le32 media;
++	__le32 bytes;
++	u8 data[VOIP_PERIOD_BYTES];
++} __packed;
++
++static_assert(sizeof(struct voip_map_table) == 24);
++static_assert(sizeof(struct voip_map_cmd) == 25);
++static_assert(sizeof(struct voip_cvs_create) == 34);
++static_assert(sizeof(struct voip_cvp_create) == 44);
++static_assert(sizeof(struct voip_cvs_config) == 28);
++static_assert(sizeof(struct voip_cvp_get) == 22);
++static_assert(sizeof(struct voip_cal_cmd) == 340);
++static_assert(sizeof(struct voip_frame) <= VOIP_PAGE);
++
++struct voip_cal_desc {
++	const char *file;
++	size_t bytes;
++	const char *digest;
++	const char *columns;
++	size_t column_bytes;
++	const char *column_digest;
++	enum q6voice_service_type service;
++	u32 reg;
++	u32 dereg;
++};
++
++#define VOIP_FW "thinksmart/fluence/voip-"
++static const struct voip_cal_desc voip_cals[] = {
++	{ VOIP_FW "cvs-static.bin", 1288,
++	  "37c4ffad2ff7e92c26026bf08eadf61d680976f81d3e0430e4b47900bafd3f4a",
++	  VOIP_FW "cvs-static.cols", 88,
++	  "54f0bd35716cf904a6bb3cd6710b74f8913874a887d9272a048112752af175c1",
++	  Q6VOICE_SERVICE_CVS, 0x1307d, 0x1307e },
++	{ VOIP_FW "cvp-device.bin", 1048,
++	  "556dbdeff19d78fec56d1b07c7888840994db3af5149ea60a1c89fc778858021",
++	  NULL, 0, NULL,
++	  Q6VOICE_SERVICE_CVP, 0x11371, 0x11372 },
++	{ VOIP_FW "cvp-static.bin", 11176,
++	  "34a801ebb9c2016d41ecf62f742a262f6a5d0ee9fa0c110b8475b7f851e36086",
++	  VOIP_FW "cvp-static.cols", 88,
++	  "54f0bd35716cf904a6bb3cd6710b74f8913874a887d9272a048112752af175c1",
++	  Q6VOICE_SERVICE_CVP, 0x13079, 0x1307a },
++	{ VOIP_FW "cvp-dynamic.bin", 1312,
++	  "8ba9dba920840b57d8625cd3548ea907f63f41fcf9dad955de36f05cb593a27c",
++	  VOIP_FW "cvp-dynamic.cols", 100,
++	  "49a80cb2fa67a7fe258e91390f973c01764765d9e9f399245cd86b48c5ca5ef1",
++	  Q6VOICE_SERVICE_CVP, 0x1307b, 0x1307c },
++};
++MODULE_FIRMWARE(VOIP_FW "cvs-static.bin");
++MODULE_FIRMWARE(VOIP_FW "cvs-static.cols");
++MODULE_FIRMWARE(VOIP_FW "cvp-device.bin");
++MODULE_FIRMWARE(VOIP_FW "cvp-static.bin");
++MODULE_FIRMWARE(VOIP_FW "cvp-static.cols");
++MODULE_FIRMWARE(VOIP_FW "cvp-dynamic.bin");
++MODULE_FIRMWARE(VOIP_FW "cvp-dynamic.cols");
++
++struct voip_mapping {
++	void *area;
++	dma_addr_t addr;
++	size_t size;
++	u32 handle;
++	bool unknown;
++};
++
++struct voip_cal {
++	struct voip_mapping mem;
++	u32 bytes;
++	u8 columns[VOIP_COLS_MAX];
++	bool registered;
++};
++
++struct voip_pcm {
++	struct snd_pcm_substream *substream;
++	struct snd_pcm_runtime *runtime;
++	snd_pcm_uframes_t hw_ptr;
++	snd_pcm_uframes_t pos;
++	bool running;
++	bool period;
++	bool xrun;
++	unsigned long last_io;
++};
++
++struct voip_reply {
++	enum q6voice_service_type service;
++	u32 command;
++	u32 opcode;
++	u32 token;
++	u32 status;
++	u32 value;
++	u16 source;
++};
++
++struct q6voice_voip {
++	struct device *dev;
++	struct q6voice_voip_client client;
++	/* Serialize graph changes; APR receive never takes this mutex. */
++	struct mutex mutex;
++	/* Protect APR reply matching and runtime/ring access. */
++	spinlock_t lock;
++	struct completion completion;
++	struct completion io_ready;
++	struct voip_reply reply;
++	unsigned int generation;
++	u32 token;
++	u16 handle[Q6VOICE_SERVICE_COUNT];
++	bool stream_attached;
++	bool cvp_attached;
++	bool cvp_enabled;
++	bool started;
++	bool unknown_session;
++	bool client_registered;
++	bool active;
++	bool ready;
++	bool await_capture;
++	bool fault;
++	unsigned int io_seen;
++	struct voip_mapping oob;
++	struct voip_mapping readback;
++	struct voip_cal cal[ARRAY_SIZE(voip_cals)];
++	struct voip_pcm pcm[2];
++	struct work_struct period_work;
++	struct delayed_work watchdog;
++};
++
++static struct voip_region voip_region(dma_addr_t addr, size_t size)
++{
++	return (struct voip_region) {
++		.addr = { cpu_to_le32(lower_32_bits(addr)), cpu_to_le32(upper_32_bits(addr)) },
++		.size = cpu_to_le32(size),
++	};
++}
++
++static int voip_command(struct q6voice_voip *v, enum q6voice_service_type service,
++			u32 opcode, const void *payload, size_t bytes, u32 response, u32 *value)
++{
++	struct {
++		struct apr_hdr hdr;
++		u8 data[sizeof(struct voip_cal_cmd)];
++	} pkt = {
++		.hdr = {
++			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
++			.pkt_size = APR_HDR_SIZE + bytes,
++			.dest_port = v->handle[service],
++			.opcode = opcode,
++		},
++	};
++	unsigned long flags;
++	u32 dsp_status = 0;
++	int ret;
++
++	lockdep_assert_held(&v->mutex);
++	if (WARN_ON_ONCE(bytes > sizeof(pkt.data)))
++		return -EINVAL;
++	if (bytes)
++		memcpy(pkt.data, payload, bytes);
++	if (!++v->token)
++		++v->token;
++	pkt.hdr.token = v->token;
++
++	reinit_completion(&v->completion);
++	spin_lock_irqsave(&v->lock, flags);
++	v->reply = (struct voip_reply) {
++		.service = service, .command = opcode, .opcode = response,
++		.token = v->token, .source = pkt.hdr.dest_port,
++	};
++	spin_unlock_irqrestore(&v->lock, flags);
++
++	ret = q6voice_voip_send(service, v->generation, &pkt.hdr);
++	if (!ret && !wait_for_completion_timeout(&v->completion, VOIP_CMD_TIMEOUT))
++		ret = -ETIMEDOUT;
++
++	spin_lock_irqsave(&v->lock, flags);
++	v->reply.command = 0;
++	if (!ret) {
++		dsp_status = v->reply.status;
++		if (dsp_status)
++			ret = -EREMOTEIO;
++		if (!ret && value)
++			*value = v->reply.value;
++	}
++	spin_unlock_irqrestore(&v->lock, flags);
++
++	if (ret)
++		dev_warn_ratelimited(v->dev, "VoIP service %d command %#x failed: %d (DSP %#x)\n",
++				     service, opcode, ret, dsp_status);
++	return ret;
++}
++
++static void voip_reply(struct q6voice_voip *v, enum q6voice_service_type service,
++		       const struct apr_resp_pkt *data)
++{
++	struct voip_reply *reply = &v->reply;
++	u32 status, value = 0;
++
++	/* MVM returns the mapping handle from service port zero. */
++	if (!reply->command || service != reply->service || data->hdr.token != reply->token ||
++	    (reply->source && data->hdr.src_port != reply->source &&
++	     !(reply->opcode == VSS_MVM_MAP_RSP && data->hdr.opcode == VSS_MVM_MAP_RSP &&
++	       !data->hdr.src_port)))
++		return;
++
++	if (data->hdr.opcode == APR_BASIC_RSP_RESULT) {
++		if (data->payload_size != 8 || get_unaligned_le32(data->payload) != reply->command)
++			return;
++		status = get_unaligned_le32(data->payload + 4);
++		if (!status && reply->opcode)
++			return;
++		value = data->hdr.src_port;
++	} else if (reply->opcode && data->hdr.opcode == reply->opcode) {
++		if (data->payload_size != 4)
++			return;
++		value = get_unaligned_le32(data->payload);
++		status = reply->opcode == VSS_CVP_GET_RSP ? value : 0;
++	} else {
++		return;
++	}
++
++	reply->status = status;
++	reply->value = value;
++	reply->command = 0;
++	complete(&v->completion);
++}
++
++static bool voip_uncertain(int ret)
++{
++	return ret == -ETIMEDOUT || ret == -EPROTO;
++}
++
++static int voip_simple(struct q6voice_voip *v, enum q6voice_service_type service, u32 cmd)
++{
++	return voip_command(v, service, cmd, NULL, 0, 0, NULL);
++}
++
++static int voip_u32(struct q6voice_voip *v, enum q6voice_service_type service, u32 cmd, u32 value)
++{
++	__le32 payload = cpu_to_le32(value);
++
++	return voip_command(v, service, cmd, &payload, sizeof(payload), 0, NULL);
++}
++
++static int voip_attach(struct q6voice_voip *v, u32 cmd, enum q6voice_service_type service)
++{
++	__le16 handle = cpu_to_le16(v->handle[service]);
++
++	return voip_command(v, Q6VOICE_SERVICE_MVM, cmd, &handle, sizeof(handle), 0, NULL);
++}
++
++static int voip_create_session(struct q6voice_voip *v, enum q6voice_service_type service,
++			       u32 cmd, const void *data, size_t size)
++{
++	u32 handle;
++	int ret;
++
++	ret = voip_command(v, service, cmd, data, size, 0, &handle);
++	if (!ret && !handle)
++		ret = -EPROTO;
++	if (voip_uncertain(ret))
++		v->unknown_session = true;
++	if (!ret)
++		WRITE_ONCE(v->handle[service], handle);
++	return ret;
++}
++
++static int voip_alloc(struct q6voice_voip *v, struct voip_mapping *mem, size_t size)
++{
++	mem->size = ALIGN(size, VOIP_PAGE);
++	mem->area = dma_alloc_coherent(v->dev, VOIP_PAGE + mem->size, &mem->addr, GFP_KERNEL);
++	if (!mem->area)
++		return -ENOMEM;
++
++	get_device(v->dev);
++	return 0;
++}
++
++static void voip_free(struct q6voice_voip *v, struct voip_mapping *mem)
++{
++	if (!mem->area || mem->handle || mem->unknown)
++		return;
++	memzero_explicit(mem->area, VOIP_PAGE + mem->size);
++	dma_free_coherent(v->dev, VOIP_PAGE + mem->size, mem->area, mem->addr);
++	put_device(v->dev);
++	memset(mem, 0, sizeof(*mem));
++}
++
++static int voip_map(struct q6voice_voip *v, struct voip_mapping *mem)
++{
++	struct voip_map_cmd cmd = {
++		.table = voip_region(mem->addr, sizeof(struct voip_map_table)),
++		.cached = 1,
++		.line_size = cpu_to_le16(128),
++		.access = cpu_to_le32(3),
++		.page_size = cpu_to_le32(VOIP_PAGE),
++		.min_width = 8,
++		.max_width = 64,
++	};
++	struct voip_map_table *table = mem->area;
++	u32 handle;
++	int ret;
++
++	table->block = voip_region(mem->addr + VOIP_PAGE, mem->size);
++	dma_wmb();
++	ret = voip_command(v, Q6VOICE_SERVICE_MVM, VSS_MVM_MAP, &cmd, sizeof(cmd),
++			   VSS_MVM_MAP_RSP, &handle);
++	if (!ret && !handle)
++		ret = -EPROTO;
++	if (voip_uncertain(ret))
++		mem->unknown = true;
++	if (!ret)
++		mem->handle = handle;
++	return ret;
++}
++
++static void voip_unmap(struct q6voice_voip *v, struct voip_mapping *mem)
++{
++	if (mem->handle && !voip_u32(v, Q6VOICE_SERVICE_MVM, VSS_MVM_UNMAP, mem->handle))
++		mem->handle = 0;
++	voip_free(v, mem);
++}
++
++static bool voip_check_hash(const struct firmware *fw, size_t size, const char *digest)
++{
++	u8 actual[SHA256_DIGEST_SIZE], expected[SHA256_DIGEST_SIZE];
++
++	if (fw->size != size || hex2bin(expected, digest, sizeof(expected)))
++		return false;
++	sha256(fw->data, fw->size, actual);
++	return !memcmp(actual, expected, sizeof(actual));
++}
++
++static int voip_read_cal(struct q6voice_voip *v, unsigned int i)
++{
++	const struct voip_cal_desc *desc = &voip_cals[i];
++	struct voip_cal *cal = &v->cal[i];
++	const struct firmware *fw;
++	int ret;
++
++	ret = request_firmware_direct(&fw, desc->file, v->dev);
++	if (ret)
++		return ret;
++	if (!voip_check_hash(fw, desc->bytes, desc->digest)) {
++		ret = -EKEYREJECTED;
++	} else {
++		ret = voip_alloc(v, &cal->mem, fw->size);
++		if (!ret) {
++			cal->bytes = fw->size;
++			memcpy(cal->mem.area + VOIP_PAGE, fw->data, fw->size);
++		}
++	}
++	release_firmware(fw);
++	if (ret || !desc->columns)
++		return ret;
++
++	ret = request_firmware_direct(&fw, desc->columns, v->dev);
++	if (ret)
++		return ret;
++	if (!voip_check_hash(fw, desc->column_bytes, desc->column_digest))
++		ret = -EKEYREJECTED;
++	else
++		memcpy(cal->columns, fw->data, fw->size);
++	release_firmware(fw);
++	return ret;
++}
++
++static int voip_register_cal(struct q6voice_voip *v, unsigned int i)
++{
++	const struct voip_cal_desc *desc = &voip_cals[i];
++	struct voip_cal *cal = &v->cal[i];
++	struct voip_cal_cmd cmd;
++	size_t size;
++	int ret;
++
++	ret = voip_map(v, &cal->mem);
++	if (ret)
++		return ret;
++
++	cmd.handle = cpu_to_le32(cal->mem.handle);
++	cmd.region = voip_region(cal->mem.addr + VOIP_PAGE, cal->bytes);
++	size = offsetof(struct voip_cal_cmd, columns);
++	if (desc->columns) {
++		memcpy(cmd.columns, cal->columns, sizeof(cmd.columns));
++		size = sizeof(cmd);
++	}
++	ret = voip_command(v, desc->service, desc->reg, &cmd, size, 0, NULL);
++	cal->registered = !ret || voip_uncertain(ret);
++	return ret;
++}
++
++static int voip_check_fluence(struct q6voice_voip *v)
++{
++	struct voip_mapping *mem = &v->readback;
++	struct voip_cvp_get cmd;
++	const void *value;
++	int ret;
++
++	ret = voip_map(v, mem);
++	if (ret)
++		return ret;
++
++	cmd.handle = cpu_to_le32(mem->handle);
++	cmd.addr = voip_region(mem->addr + VOIP_PAGE, 0).addr;
++	/* Advertise the mapped capacity, not the size of the expected parameter. */
++	cmd.size = cpu_to_le16(VOIP_READBACK_SIZE);
++	cmd.module = cpu_to_le32(VSS_FLUENCE_MODULE);
++	cmd.param = cpu_to_le32(VSS_FLUENCE_ENABLE);
++	ret = voip_command(v, Q6VOICE_SERVICE_CVP, VSS_CVP_GET, &cmd, sizeof(cmd),
++			   VSS_CVP_GET_RSP, NULL);
++	if (ret)
++		return ret;
++
++	dma_rmb();
++	value = mem->area + VOIP_PAGE;
++	if (get_unaligned_le32(value) != VSS_FLUENCE_MODULE ||
++	    get_unaligned_le32(value + 4) != VSS_FLUENCE_ENABLE ||
++	    get_unaligned_le32(value + 8) != sizeof(u32) ||
++	    get_unaligned_le32(value + 12) != 1)
++		return -ENODATA;
++
++	dev_info(v->dev, "ThinkSmart VoIP CVP %#x reports Fluence enabled\n",
++		 v->handle[Q6VOICE_SERVICE_CVP]);
++	return 0;
++}
++
++static bool voip_owned(struct q6voice_voip *v)
++{
++	unsigned int i;
++
++	if (v->unknown_session || v->oob.area || v->readback.area)
++		return true;
++	for (i = 0; i < Q6VOICE_SERVICE_COUNT; i++)
++		if (v->handle[i])
++			return true;
++	for (i = 0; i < ARRAY_SIZE(v->cal); i++)
++		if (v->cal[i].mem.area)
++			return true;
++	return false;
++}
++
++static void voip_destroy(struct q6voice_voip *v, enum q6voice_service_type type)
++{
++	if (v->handle[type] && !voip_simple(v, type, VSS_DESTROY))
++		WRITE_ONCE(v->handle[type], 0);
++}
++
++static int voip_tx_mute(struct q6voice_voip *v, bool mute)
++{
++	const __le16 payload[] = { cpu_to_le16(0), cpu_to_le16(mute), cpu_to_le16(0) };
++
++	return voip_command(v, Q6VOICE_SERVICE_CVS, VSS_CVS_MUTE,
++			    payload, sizeof(payload), 0, NULL);
++}
++
++static int voip_stop(struct q6voice_voip *v)
++{
++	unsigned long flags;
++	int i;
++
++	spin_lock_irqsave(&v->lock, flags);
++	v->ready = false;
++	v->await_capture = false;
++	spin_unlock_irqrestore(&v->lock, flags);
++	cancel_delayed_work(&v->watchdog);
++
++	if (v->started && v->handle[Q6VOICE_SERVICE_CVS])
++		voip_tx_mute(v, true);
++	if (v->started && !voip_simple(v, Q6VOICE_SERVICE_MVM, VSS_MVM_STOP))
++		v->started = false;
++	if (v->cvp_attached && !voip_attach(v, VSS_MVM_DETACH_CVP, Q6VOICE_SERVICE_CVP))
++		v->cvp_attached = false;
++	if (v->cvp_enabled && !voip_simple(v, Q6VOICE_SERVICE_CVP, VSS_CVP_DISABLE))
++		v->cvp_enabled = false;
++	for (i = ARRAY_SIZE(voip_cals) - 1; i >= 0; i--) {
++		const struct voip_cal_desc *desc = &voip_cals[i];
++
++		if (v->cal[i].registered && !voip_simple(v, desc->service, desc->dereg))
++			v->cal[i].registered = false;
++	}
++
++	voip_destroy(v, Q6VOICE_SERVICE_CVP);
++	if (!v->handle[Q6VOICE_SERVICE_CVP]) {
++		v->cvp_enabled = false;
++		v->cvp_attached = false;
++	}
++	if (v->stream_attached && !voip_attach(v, VSS_MVM_DETACH_STREAM, Q6VOICE_SERVICE_CVS))
++		v->stream_attached = false;
++	voip_destroy(v, Q6VOICE_SERVICE_CVS);
++	if (!v->handle[Q6VOICE_SERVICE_CVS])
++		v->stream_attached = false;
++
++	spin_lock_irqsave(&v->lock, flags);
++	v->active = false;
++	spin_unlock_irqrestore(&v->lock, flags);
++
++	/* A consumer may still dereference its shared pages until destroy is acknowledged. */
++	for (i = ARRAY_SIZE(voip_cals) - 1; i >= 0; i--) {
++		if (!v->handle[voip_cals[i].service]) {
++			v->cal[i].registered = false;
++			voip_unmap(v, &v->cal[i].mem);
++		} else {
++			voip_free(v, &v->cal[i].mem);
++		}
++	}
++	if (!v->handle[Q6VOICE_SERVICE_CVP])
++		voip_unmap(v, &v->readback);
++	else
++		voip_free(v, &v->readback);
++	if (!v->handle[Q6VOICE_SERVICE_CVS])
++		voip_unmap(v, &v->oob);
++	else
++		voip_free(v, &v->oob);
++
++	if (!v->handle[Q6VOICE_SERVICE_CVS] && !v->handle[Q6VOICE_SERVICE_CVP] &&
++	    !v->unknown_session && !v->oob.area && !v->readback.area) {
++		for (i = 0; i < ARRAY_SIZE(v->cal); i++)
++			if (v->cal[i].mem.area)
++				break;
++		if (i == ARRAY_SIZE(v->cal)) {
++			voip_destroy(v, Q6VOICE_SERVICE_MVM);
++			if (!v->handle[Q6VOICE_SERVICE_MVM])
++				v->started = false;
++		}
++	}
++
++	return voip_owned(v) ? -EIO : 0;
++}
++
++static int voip_start(struct q6voice_voip *v)
++{
++	static const char mvm_name[20] = "default voip";
++	static const struct voip_cvs_create cvs = {
++		.direction = cpu_to_le16(2),
++		.encoder = cpu_to_le32(VSS_MEDIA_PCM_48K),
++		.decoder = cpu_to_le32(VSS_MEDIA_PCM_48K),
++		.network = cpu_to_le32(VSS_NETWORK_VOIP),
++		.name = "default q6 voice",
++	};
++	static const struct voip_cvp_create cvp = {
++		.direction = cpu_to_le16(2),
++		.tx_port = cpu_to_le16(VSS_TX_PORT),
++		.tx_topology = cpu_to_le32(VSS_TX_FLUENCE),
++		.rx_port = cpu_to_le16(VSS_RX_PORT),
++		.rx_topology = cpu_to_le32(VSS_RX_SPEAKER),
++		.profile = cpu_to_le32(VSS_NETWORK_NONE),
++		.ec_mode = cpu_to_le32(VSS_EC_INTERNAL),
++		.ec_port = cpu_to_le16(0xffff),
++	};
++	static const __le16 channels[] = { cpu_to_le16(2), cpu_to_le16(1) };
++	static const __le16 timing[] = {
++		cpu_to_le16(0), cpu_to_le16(8000), cpu_to_le16(3300), cpu_to_le16(8300),
++	};
++	static const __le32 media[] = {
++		cpu_to_le32(VSS_MEDIA_PCM_48K), cpu_to_le32(VSS_MEDIA_PCM_48K),
++	};
++	struct voip_cvs_config exchange;
++	unsigned long flags;
++	unsigned int i;
++	int ret;
++
++	if (voip_owned(v) && voip_stop(v))
++		return -EIO;
++	ret = q6voice_voip_generation(&i);
++	if (ret)
++		return ret;
++	WRITE_ONCE(v->generation, i);
++	spin_lock_irqsave(&v->lock, flags);
++	v->await_capture = false;
++	spin_unlock_irqrestore(&v->lock, flags);
++	cancel_delayed_work(&v->watchdog);
++
++	for (i = 0; i < ARRAY_SIZE(voip_cals); i++) {
++		memset(&v->cal[i], 0, sizeof(v->cal[i]));
++		ret = voip_read_cal(v, i);
++		if (ret) {
++			dev_err_ratelimited(v->dev, "VoIP calibration %s unavailable: %d\n",
++					    voip_cals[i].file, ret);
++			goto fail;
++		}
++	}
++	ret = voip_alloc(v, &v->oob, 2 * VOIP_PAGE);
++	if (ret)
++		goto fail;
++	ret = voip_alloc(v, &v->readback, VOIP_READBACK_SIZE);
++	if (ret)
++		goto fail;
++	ret = voip_create_session(v, Q6VOICE_SERVICE_MVM, VSS_MVM_CREATE,
++				  mvm_name, sizeof(mvm_name));
++	if (ret)
++		goto fail;
++	ret = voip_create_session(v, Q6VOICE_SERVICE_CVS, VSS_CVS_CREATE, &cvs, sizeof(cvs));
++	if (ret)
++		goto fail;
++	ret = voip_attach(v, VSS_MVM_ATTACH_STREAM, Q6VOICE_SERVICE_CVS);
++	v->stream_attached = !ret || voip_uncertain(ret);
++	if (ret)
++		goto fail;
++	ret = voip_map(v, &v->oob);
++	if (ret)
++		goto fail;
++	ret = voip_u32(v, Q6VOICE_SERVICE_CVS, VSS_CVS_EXCHANGE_MODE, 1);
++	if (ret)
++		goto fail;
++	exchange.handle = cpu_to_le32(v->oob.handle);
++	exchange.encoder = voip_region(v->oob.addr + 2 * VOIP_PAGE, VOIP_PAGE);
++	exchange.decoder = voip_region(v->oob.addr + VOIP_PAGE, VOIP_PAGE);
++	ret = voip_command(v, Q6VOICE_SERVICE_CVS, VSS_CVS_EXCHANGE_CONFIG, &exchange,
++			   sizeof(exchange), 0, NULL);
++	if (ret)
++		goto fail;
++
++	ret = voip_create_session(v, Q6VOICE_SERVICE_CVP, VSS_CVP_CREATE, &cvp, sizeof(cvp));
++	if (ret)
++		goto fail;
++	ret = voip_command(v, Q6VOICE_SERVICE_CVP, VSS_CVP_CHANNELS, channels,
++			   sizeof(channels), 0, NULL);
++	if (ret)
++		goto fail;
++	ret = voip_simple(v, Q6VOICE_SERVICE_CVP, VSS_CVP_COMMIT);
++	if (ret)
++		goto fail;
++	for (i = 0; i < ARRAY_SIZE(voip_cals); i++) {
++		ret = voip_register_cal(v, i);
++		if (ret)
++			goto fail;
++	}
++	ret = voip_simple(v, Q6VOICE_SERVICE_CVP, VSS_CVP_ENABLE);
++	v->cvp_enabled = !ret || voip_uncertain(ret);
++	if (ret)
++		goto fail;
++	ret = voip_attach(v, VSS_MVM_ATTACH_CVP, Q6VOICE_SERVICE_CVP);
++	v->cvp_attached = !ret || voip_uncertain(ret);
++	if (ret)
++		goto fail;
++	ret = voip_u32(v, Q6VOICE_SERVICE_MVM, VSS_MVM_TTY_MODE, 0);
++	if (ret)
++		goto fail;
++	ret = voip_u32(v, Q6VOICE_SERVICE_MVM, VSS_MVM_CAL_NETWORK, VSS_NETWORK_NONE);
++	if (ret)
++		goto fail;
++	ret = voip_u32(v, Q6VOICE_SERVICE_MVM, VSS_MVM_CAL_MEDIA, VSS_MEDIA_PCM_48K);
++	if (ret)
++		goto fail;
++	ret = voip_command(v, Q6VOICE_SERVICE_CVS, VSS_CVS_MEDIA, media, sizeof(media), 0, NULL);
++	if (ret)
++		goto fail;
++	ret = voip_u32(v, Q6VOICE_SERVICE_MVM, VSS_MVM_CAL_NETWORK, VSS_NETWORK_VOIP);
++	if (ret)
++		goto fail;
++	ret = voip_command(v, Q6VOICE_SERVICE_MVM, VSS_MVM_VOICE_TIMING, timing,
++			   sizeof(timing), 0, NULL);
++	if (ret)
++		goto fail;
++	ret = voip_tx_mute(v, false);
++	if (ret)
++		goto fail;
++
++	spin_lock_irqsave(&v->lock, flags);
++	reinit_completion(&v->io_ready);
++	v->active = true;
++	v->fault = false;
++	v->io_seen = 0;
++	for (i = 0; i < ARRAY_SIZE(v->pcm); i++)
++		v->pcm[i].last_io = jiffies;
++	spin_unlock_irqrestore(&v->lock, flags);
++	ret = voip_simple(v, Q6VOICE_SERVICE_MVM, VSS_MVM_START);
++	v->started = !ret || voip_uncertain(ret);
++	if (ret)
++		goto fail;
++	if (!wait_for_completion_timeout(&v->io_ready, VOIP_IO_TIMEOUT)) {
++		ret = -ETIMEDOUT;
++		goto fail;
++	}
++	spin_lock_irqsave(&v->lock, flags);
++	ret = v->fault ? -EIO : 0;
++	spin_unlock_irqrestore(&v->lock, flags);
++	if (ret)
++		goto fail;
++	ret = voip_check_fluence(v);
++	if (ret)
++		goto fail;
++	queue_delayed_work(system_wq, &v->watchdog, VOIP_IO_TIMEOUT);
++	return 0;
++
++fail:
++	voip_stop(v);
++	return ret;
++}
++
++static void voip_ring(struct voip_pcm *pcm, void *frame, bool capture)
++{
++	struct snd_pcm_runtime *runtime = pcm->runtime;
++	snd_pcm_uframes_t app, head, tail, queued;
++	void *area;
++
++	if (!pcm->running || pcm->xrun)
++		return;
++
++	app = READ_ONCE(runtime->control->appl_ptr);
++	if (app >= runtime->boundary)
++		goto xrun;
++	head = capture ? pcm->hw_ptr : app;
++	tail = capture ? app : pcm->hw_ptr;
++	queued = head >= tail ? head - tail : runtime->boundary - tail + head;
++	if (queued > runtime->buffer_size ||
++	    (capture ? runtime->buffer_size - queued : queued) < VOIP_PERIOD_FRAMES)
++		goto xrun;
++
++	area = runtime->dma_area + frames_to_bytes(runtime, pcm->pos);
++	if (capture) {
++		memcpy(area, frame, VOIP_PERIOD_BYTES);
++	} else {
++		/* Read playback samples after observing the committed application pointer. */
++		smp_rmb();
++		memcpy(frame, area, VOIP_PERIOD_BYTES);
++	}
++
++	pcm->pos += VOIP_PERIOD_FRAMES;
++	if (pcm->pos >= runtime->buffer_size)
++		pcm->pos = 0;
++	pcm->hw_ptr += VOIP_PERIOD_FRAMES;
++	if (pcm->hw_ptr >= runtime->boundary)
++		pcm->hw_ptr = 0;
++	pcm->period = true;
++	return;
++
++xrun:
++	pcm->xrun = true;
++}
++
++static void voip_fault(struct q6voice_voip *v)
++{
++	v->fault = true;
++	v->pcm[SNDRV_PCM_STREAM_CAPTURE].xrun = true;
++	v->pcm[SNDRV_PCM_STREAM_PLAYBACK].xrun = true;
++	complete(&v->io_ready);
++	schedule_work(&v->period_work);
++}
++
++static void voip_oob(struct q6voice_voip *v, const struct apr_resp_pkt *data, bool capture)
++{
++	const u16 handle = READ_ONCE(v->handle[Q6VOICE_SERVICE_CVS]);
++	const unsigned int dir = capture ? SNDRV_PCM_STREAM_CAPTURE : SNDRV_PCM_STREAM_PLAYBACK;
++	struct voip_pcm *pcm = &v->pcm[dir];
++	struct apr_hdr ack = {
++		.hdr_field = APR_SEQ_CMD_HDR_FIELD,
++		.pkt_size = APR_HDR_SIZE,
++		.dest_port = handle,
++		.opcode = capture ? VSS_CVS_ENC_CONSUMED : VSS_CVS_DEC_READY,
++	};
++	struct voip_frame *frame;
++	bool valid = true;
++	int ret;
++
++	if (!v->active || !handle || data->hdr.src_port != handle)
++		return;
++
++	frame = v->oob.area + (capture ? 2 * VOIP_PAGE : VOIP_PAGE);
++	if (capture) {
++		dma_rmb();
++		valid = le32_to_cpu(frame->media) == VSS_MEDIA_PCM_48K &&
++			le32_to_cpu(frame->bytes) == VOIP_PERIOD_BYTES;
++		if (v->ready && valid)
++			voip_ring(pcm, frame->data, true);
++		dma_mb();
++	} else {
++		frame->timestamp = 0;
++		frame->media = cpu_to_le32(VSS_MEDIA_PCM_48K);
++		frame->bytes = cpu_to_le32(VOIP_PERIOD_BYTES);
++		memset(frame->data, 0, VOIP_PERIOD_BYTES);
++		if (v->ready)
++			voip_ring(pcm, frame->data, false);
++		dma_wmb();
++	}
++	ret = q6voice_voip_send(Q6VOICE_SERVICE_CVS, READ_ONCE(v->generation), &ack);
++	if (ret || !valid) {
++		dev_warn_ratelimited(v->dev, "VoIP %s packet failed (%d, media %#x, bytes %u)\n",
++				     capture ? "UL" : "DL", ret,
++				     le32_to_cpu(frame->media), le32_to_cpu(frame->bytes));
++		voip_fault(v);
++		return;
++	}
++
++	pcm->last_io = jiffies;
++	v->io_seen |= BIT(dir);
++	if (v->io_seen == (BIT(SNDRV_PCM_STREAM_CAPTURE) | BIT(SNDRV_PCM_STREAM_PLAYBACK)))
++		complete(&v->io_ready);
++	if (pcm->period || pcm->xrun)
++		schedule_work(&v->period_work);
++}
++
++static void voip_receive(struct q6voice_voip_client *client, enum q6voice_service_type service,
++			 unsigned int generation, const struct apr_resp_pkt *data)
++{
++	struct q6voice_voip *v = container_of(client, struct q6voice_voip, client);
++	unsigned long flags;
++
++	spin_lock_irqsave(&v->lock, flags);
++	if (generation != READ_ONCE(v->generation))
++		goto out;
++	if (service == Q6VOICE_SERVICE_CVS && data->hdr.opcode == VSS_CVS_ENC_READY)
++		voip_oob(v, data, true);
++	else if (service == Q6VOICE_SERVICE_CVS && data->hdr.opcode == VSS_CVS_DEC_REQUEST)
++		voip_oob(v, data, false);
++	else
++		voip_reply(v, service, data);
++out:
++	spin_unlock_irqrestore(&v->lock, flags);
++}
++
++static void voip_period_work(struct work_struct *work)
++{
++	struct q6voice_voip *v = container_of(work, struct q6voice_voip, period_work);
++	unsigned int i;
++
++	/* APR RX must remain free to complete commands issued under PCM stream locks. */
++	for (i = 0; i < ARRAY_SIZE(v->pcm); i++) {
++		struct voip_pcm *pcm = &v->pcm[i];
++		struct snd_pcm_substream *substream = READ_ONCE(pcm->substream);
++		unsigned long flags;
++		bool elapsed, xrun;
++
++		if (!substream)
++			continue;
++		snd_pcm_stream_lock(substream);
++		spin_lock_irqsave(&v->lock, flags);
++		elapsed = pcm->running && pcm->period;
++		xrun = pcm->running && pcm->xrun;
++		pcm->period = false;
++		spin_unlock_irqrestore(&v->lock, flags);
++
++		if (xrun && substream->runtime && snd_pcm_running(substream))
++			snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
++		else if (elapsed)
++			snd_pcm_period_elapsed_under_stream_lock(substream);
++		snd_pcm_stream_unlock(substream);
++	}
++}
++
++static void voip_watchdog(struct work_struct *work)
++{
++	struct q6voice_voip *v = container_of(to_delayed_work(work), struct q6voice_voip, watchdog);
++	unsigned long flags;
++	unsigned int i;
++
++	spin_lock_irqsave(&v->lock, flags);
++	if (!v->active) {
++		if (v->await_capture) {
++			v->await_capture = false;
++			v->pcm[SNDRV_PCM_STREAM_PLAYBACK].xrun = true;
++			schedule_work(&v->period_work);
++		}
++		goto out;
++	}
++	for (i = 0; i < ARRAY_SIZE(v->pcm); i++) {
++		if (time_after_eq(jiffies, v->pcm[i].last_io + VOIP_IO_TIMEOUT)) {
++			dev_warn_ratelimited(v->dev, "VoIP DSP stopped sending PCM packets\n");
++			voip_fault(v);
++			goto out;
++		}
++	}
++	queue_delayed_work(system_wq, &v->watchdog, VOIP_IO_TIMEOUT);
++out:
++	spin_unlock_irqrestore(&v->lock, flags);
++}
++
++static void voip_close_graph(struct q6voice_voip *v)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&v->lock, flags);
++	v->ready = false;
++	if (v->active || v->await_capture) {
++		v->pcm[SNDRV_PCM_STREAM_CAPTURE].xrun = true;
++		v->pcm[SNDRV_PCM_STREAM_PLAYBACK].xrun = true;
++		schedule_work(&v->period_work);
++	}
++	spin_unlock_irqrestore(&v->lock, flags);
++}
++
++static void voip_release(void *data)
++{
++	struct q6voice_voip *v = data;
++	bool poisoned;
++
++	mutex_lock(&v->mutex);
++	poisoned = !!voip_stop(v);
++	mutex_unlock(&v->mutex);
++	if (v->client_registered)
++		q6voice_voip_unregister(&v->client, poisoned);
++	cancel_delayed_work_sync(&v->watchdog);
++	cancel_work_sync(&v->period_work);
++	if (poisoned)
++		dev_crit(v->dev, "VoIP teardown incomplete; DSP mappings retained until reboot\n");
++}
++
++struct q6voice_voip *q6voice_voip_create(struct device *dev)
++{
++	struct q6voice_voip *v;
++	int ret;
++
++	v = devm_kzalloc(dev, sizeof(*v), GFP_KERNEL);
++	if (!v)
++		return ERR_PTR(-ENOMEM);
++	v->dev = dev;
++	v->client.receive = voip_receive;
++	mutex_init(&v->mutex);
++	spin_lock_init(&v->lock);
++	init_completion(&v->completion);
++	init_completion(&v->io_ready);
++	INIT_WORK(&v->period_work, voip_period_work);
++	INIT_DELAYED_WORK(&v->watchdog, voip_watchdog);
++	ret = devm_add_action_or_reset(dev, voip_release, v);
++	return ret ? ERR_PTR(ret) : v;
++}
++
++int q6voice_voip_pcm_new(struct q6voice_voip *v, struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_pcm *pcm = rtd->pcm;
++	unsigned int i;
++	int ret;
++
++	ret = snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(v->pcm); i++)
++		WRITE_ONCE(v->pcm[i].substream, pcm->streams[i].substream);
++	strscpy(pcm->id, VOIP_NAME, sizeof(pcm->id));
++	strscpy(pcm->name, VOIP_NAME, sizeof(pcm->name));
++	return 0;
++}
++
++void q6voice_voip_pcm_free(struct q6voice_voip *v)
++{
++	unsigned long flags;
++	unsigned int i;
++
++	mutex_lock(&v->mutex);
++	spin_lock_irqsave(&v->lock, flags);
++	for (i = 0; i < ARRAY_SIZE(v->pcm); i++) {
++		v->pcm[i].running = false;
++		v->pcm[i].runtime = NULL;
++		WRITE_ONCE(v->pcm[i].substream, NULL);
++	}
++	spin_unlock_irqrestore(&v->lock, flags);
++	voip_stop(v);
++	mutex_unlock(&v->mutex);
++	cancel_delayed_work_sync(&v->watchdog);
++	cancel_work_sync(&v->period_work);
++}
++
++int q6voice_voip_open(struct q6voice_voip *v, struct snd_pcm_substream *substream)
++{
++	static const struct snd_pcm_hardware hw = {
++		.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_MMAP |
++			SNDRV_PCM_INFO_MMAP_VALID,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++		.rates = SNDRV_PCM_RATE_48000,
++		.rate_min = VOIP_RATE,
++		.rate_max = VOIP_RATE,
++		.channels_min = 1,
++		.channels_max = 1,
++		.buffer_bytes_max = 8 * VOIP_PERIOD_BYTES,
++		.period_bytes_min = VOIP_PERIOD_BYTES,
++		.period_bytes_max = VOIP_PERIOD_BYTES,
++		.periods_min = 2,
++		.periods_max = 8,
++	};
++	unsigned int generation;
++	int ret;
++
++	ret = q6voice_voip_generation(&generation);
++	if (ret)
++		return ret;
++	mutex_lock(&v->mutex);
++	if (!v->client_registered) {
++		ret = dma_set_mask_and_coherent(v->dev, DMA_BIT_MASK(32));
++		if (!ret)
++			ret = q6voice_voip_register(&v->client);
++		if (!ret)
++			v->client_registered = true;
++	}
++	mutex_unlock(&v->mutex);
++	if (ret)
++		return ret;
++	substream->runtime->hw = hw;
++	return snd_pcm_hw_constraint_integer(substream->runtime, SNDRV_PCM_HW_PARAM_PERIODS);
++}
++
++int q6voice_voip_prepare(struct q6voice_voip *v, struct snd_pcm_substream *substream)
++{
++	struct voip_pcm *pcm = &v->pcm[substream->stream];
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	unsigned long flags;
++
++	if (runtime->period_size != VOIP_PERIOD_FRAMES ||
++	    runtime->buffer_size % VOIP_PERIOD_FRAMES)
++		return -EINVAL;
++
++	mutex_lock(&v->mutex);
++	spin_lock_irqsave(&v->lock, flags);
++	pcm->runtime = runtime;
++	pcm->running = false;
++	pcm->pos = 0;
++	pcm->hw_ptr = 0;
++	pcm->period = false;
++	pcm->xrun = false;
++	spin_unlock_irqrestore(&v->lock, flags);
++	mutex_unlock(&v->mutex);
++	return 0;
++}
++
++int q6voice_voip_hw_free(struct q6voice_voip *v, struct snd_pcm_substream *substream)
++{
++	struct voip_pcm *pcm = &v->pcm[substream->stream];
++	unsigned long flags;
++	int ret;
++
++	mutex_lock(&v->mutex);
++	spin_lock_irqsave(&v->lock, flags);
++	pcm->running = false;
++	pcm->runtime = NULL;
++	spin_unlock_irqrestore(&v->lock, flags);
++	voip_close_graph(v);
++	ret = voip_stop(v);
++	mutex_unlock(&v->mutex);
++
++	return ret;
++}
++
++int q6voice_voip_trigger(struct q6voice_voip *v, struct snd_pcm_substream *substream, int cmd)
++{
++	struct voip_pcm *pcm = &v->pcm[substream->stream];
++	bool capture = substream->stream == SNDRV_PCM_STREAM_CAPTURE;
++	unsigned long flags;
++	int ret = 0;
++
++	mutex_lock(&v->mutex);
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++		if (capture) {
++			if (!v->pcm[SNDRV_PCM_STREAM_PLAYBACK].runtime) {
++				ret = -EPIPE;
++				break;
++			}
++			ret = voip_start(v);
++			if (ret) {
++				spin_lock_irqsave(&v->lock, flags);
++				v->pcm[SNDRV_PCM_STREAM_PLAYBACK].xrun = true;
++				schedule_work(&v->period_work);
++				spin_unlock_irqrestore(&v->lock, flags);
++				break;
++			}
++		}
++		spin_lock_irqsave(&v->lock, flags);
++		if (capture) {
++			v->ready = true;
++		} else if (!v->active) {
++			v->await_capture = true;
++			mod_delayed_work(system_wq, &v->watchdog, VOIP_DUPLEX_TIMEOUT);
++		}
++		pcm->running = true;
++		pcm->xrun = false;
++		spin_unlock_irqrestore(&v->lock, flags);
++		break;
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++		spin_lock_irqsave(&v->lock, flags);
++		pcm->running = false;
++		if (!capture)
++			v->await_capture = false;
++		spin_unlock_irqrestore(&v->lock, flags);
++		if (capture) {
++			voip_close_graph(v);
++			/* Let DPCM tear down the AFE even if the DSP did not acknowledge. */
++			voip_stop(v);
++		}
++		break;
++	default:
++		ret = -EINVAL;
++	}
++	mutex_unlock(&v->mutex);
++
++	return ret;
++}
++
++snd_pcm_uframes_t q6voice_voip_pointer(struct q6voice_voip *v, struct snd_pcm_substream *substream)
++{
++	return READ_ONCE(v->pcm[substream->stream].pos);
++}
+diff --git a/sound/soc/qcom/qdsp6/q6voice-voip.h b/sound/soc/qcom/qdsp6/q6voice-voip.h
+new file mode 100644
+index 0000000..ecdcec1
+--- /dev/null
++++ b/sound/soc/qcom/qdsp6/q6voice-voip.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _Q6VOICE_VOIP_H
++#define _Q6VOICE_VOIP_H
++
++struct q6voice_voip;
++struct snd_pcm_substream;
++struct snd_soc_pcm_runtime;
++
++struct q6voice_voip *q6voice_voip_create(struct device *dev);
++int q6voice_voip_pcm_new(struct q6voice_voip *v, struct snd_soc_pcm_runtime *rtd);
++void q6voice_voip_pcm_free(struct q6voice_voip *v);
++int q6voice_voip_open(struct q6voice_voip *v, struct snd_pcm_substream *substream);
++int q6voice_voip_prepare(struct q6voice_voip *v, struct snd_pcm_substream *substream);
++int q6voice_voip_hw_free(struct q6voice_voip *v, struct snd_pcm_substream *substream);
++int q6voice_voip_trigger(struct q6voice_voip *v, struct snd_pcm_substream *substream, int cmd);
++snd_pcm_uframes_t q6voice_voip_pointer(struct q6voice_voip *v, struct snd_pcm_substream *substream);
++
++#endif
