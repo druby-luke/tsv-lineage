@@ -13,14 +13,17 @@ owns the voice session so playback alone cannot run the mic. The
 playback PCM can start in either order; its idle input is silence.
 Discard uplink during setup, require CVP Fluence readback and valid
 OOB events in both directions, and report a transport stall as XRUN.
-DSP-visible pages are freed only after their owners acknowledge
-teardown and unmap; retain uncertain mappings rather than reuse them.
+Free DSP-visible pages after acknowledged teardown and unmap. If
+ownership is uncertain, quarantine the graph and its mappings until
+remoteproc confirms LPASS shutdown. An APR disconnect alone does not
+release the mappings.
 
 Use the Lenovo factory ACDB 43/14 speakerphone tables, verified by
 SHA-256 before registration. The four raw .bin tables and three .cols
 files are requested from thinksmart/fluence/voip-*. Use the factory TX
-topology 0x10f74 and the June 2 LineageOS 15.1 RX topology 0x10f8b:
-on this DSP, the factory RX topology NONE rejects Fluence readback.
+topology 0x10f74 and the June 2 LineageOS 15.1 RX topology 0x10f8b.
+The factory database returns RX 0x10f70 (NONE) for this device pair;
+that graph passed duplex PCM but rejected Fluence readback on mainline.
 Keep the factory calibration unchanged. No experiment switch is required.
 
 Source: Lenovo CD-18781Y 201218.2018 OSS voice APR protocol and local
@@ -32,12 +35,12 @@ Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
  include/dt-bindings/sound/qcom,q6voice.h           |    1 +
  sound/soc/qcom/Kconfig                             |    1 +
  sound/soc/qcom/qdsp6/Makefile                      |    1 +
- sound/soc/qcom/qdsp6/q6voice-common.c              |  117 +-
+ sound/soc/qcom/qdsp6/q6voice-common.c              |  108 +-
  sound/soc/qcom/qdsp6/q6voice-common.h              |   12 +
- .../qdsp6/{q6voice-dai.c => q6voice-dai-main.c}    |  132 ++-
- sound/soc/qcom/qdsp6/q6voice-voip.c                | 1227 ++++++++++++++++++++
- sound/soc/qcom/qdsp6/q6voice-voip.h                |   18 +
- 9 files changed, 1505 insertions(+), 15 deletions(-)
+ .../qdsp6/{q6voice-dai.c => q6voice-dai-main.c}    |  157 ++-
+ sound/soc/qcom/qdsp6/q6voice-voip.c                | 1314 ++++++++++++++++++++
+ sound/soc/qcom/qdsp6/q6voice-voip.h                |   20 +
+ 9 files changed, 1609 insertions(+), 16 deletions(-)
 
 diff --git a/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts b/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
 index 66e4044..4829c96 100644
@@ -104,7 +107,7 @@ index 940b9ec..edc15a2 100644
  obj-$(CONFIG_SND_SOC_QDSP6_COMMON) += snd-q6dsp-common.o
  obj-$(CONFIG_SND_SOC_QDSP6_CORE) += q6core.o
 diff --git a/sound/soc/qcom/qdsp6/q6voice-common.c b/sound/soc/qcom/qdsp6/q6voice-common.c
-index e0a5e4e..06fbaa7 100644
+index e0a5e4e..3ac638a 100644
 --- a/sound/soc/qcom/qdsp6/q6voice-common.c
 +++ b/sound/soc/qcom/qdsp6/q6voice-common.c
 @@ -2,6 +2,7 @@
@@ -115,13 +118,12 @@ index e0a5e4e..06fbaa7 100644
  #include <linux/slab.h>
  #include <linux/spinlock.h>
  #include <linux/soc/qcom/apr.h>
-@@ -24,6 +25,115 @@ struct q6voice_service {
+@@ -24,6 +25,106 @@ struct q6voice_service {
  static DEFINE_SPINLOCK(q6voice_services_lock);
  static struct q6voice_service *q6voice_services[Q6VOICE_SERVICE_COUNT] = {0};
  
 +static struct q6voice_voip_client __rcu *voip_client;
 +static unsigned int voip_generation;
-+static bool voip_poisoned;
 +
 +int q6voice_voip_register(struct q6voice_voip_client *client)
 +{
@@ -129,9 +131,7 @@ index e0a5e4e..06fbaa7 100644
 +	int ret = 0;
 +
 +	spin_lock_irqsave(&q6voice_services_lock, flags);
-+	if (voip_poisoned)
-+		ret = -EIO;
-+	else if (rcu_access_pointer(voip_client))
++	if (rcu_access_pointer(voip_client))
 +		ret = -EBUSY;
 +	else
 +		rcu_assign_pointer(voip_client, client);
@@ -141,19 +141,13 @@ index e0a5e4e..06fbaa7 100644
 +}
 +EXPORT_SYMBOL_GPL(q6voice_voip_register);
 +
-+void q6voice_voip_unregister(struct q6voice_voip_client *client, bool poisoned)
++void q6voice_voip_unregister(struct q6voice_voip_client *client)
 +{
 +	unsigned long flags;
 +
 +	spin_lock_irqsave(&q6voice_services_lock, flags);
-+	if (rcu_access_pointer(voip_client) == client) {
-+		/* Do not let a rebind reuse a session whose teardown failed. */
-+		if (poisoned) {
-+			__module_get(THIS_MODULE);
-+			voip_poisoned = true;
-+		}
++	if (rcu_access_pointer(voip_client) == client)
 +		RCU_INIT_POINTER(voip_client, NULL);
-+	}
 +	spin_unlock_irqrestore(&q6voice_services_lock, flags);
 +	synchronize_rcu();
 +}
@@ -231,7 +225,7 @@ index e0a5e4e..06fbaa7 100644
  int q6voice_common_probe(struct apr_device *adev, enum q6voice_service_type type)
  {
  	struct device *dev = &adev->dev;
-@@ -60,8 +170,10 @@ void q6voice_common_remove(struct apr_device *adev)
+@@ -60,8 +161,10 @@ void q6voice_common_remove(struct apr_device *adev)
  	unsigned long flags;
  
  	spin_lock_irqsave(&q6voice_services_lock, flags);
@@ -243,7 +237,7 @@ index e0a5e4e..06fbaa7 100644
  	spin_unlock_irqrestore(&q6voice_services_lock, flags);
  
  	/* TODO: Should probably free up sessions here??? */
-@@ -204,6 +316,9 @@ int q6voice_common_callback(struct apr_device *adev, const struct apr_resp_pkt *
+@@ -204,6 +307,9 @@ int q6voice_common_callback(struct apr_device *adev, const struct apr_resp_pkt *
  	struct q6voice_session *s;
  	unsigned long flags;
  
@@ -254,7 +248,7 @@ index e0a5e4e..06fbaa7 100644
  
  	if (data->hdr.dest_port >= Q6VOICE_PATH_COUNT) {
 diff --git a/sound/soc/qcom/qdsp6/q6voice-common.h b/sound/soc/qcom/qdsp6/q6voice-common.h
-index 48735a9..0ecaf7b 100644
+index 48735a9..8d9f699 100644
 --- a/sound/soc/qcom/qdsp6/q6voice-common.h
 +++ b/sound/soc/qcom/qdsp6/q6voice-common.h
 @@ -41,4 +41,16 @@ struct q6voice_session *q6voice_session_create(enum q6voice_service_type type,
@@ -268,17 +262,17 @@ index 48735a9..0ecaf7b 100644
 +};
 +
 +int q6voice_voip_register(struct q6voice_voip_client *client);
-+void q6voice_voip_unregister(struct q6voice_voip_client *client, bool poisoned);
++void q6voice_voip_unregister(struct q6voice_voip_client *client);
 +int q6voice_voip_generation(unsigned int *generation);
 +int q6voice_voip_send(enum q6voice_service_type type, unsigned int generation,
 +		    struct apr_hdr *hdr);
 +
  #endif /*_Q6_VOICE_COMMON_H */
 diff --git a/sound/soc/qcom/qdsp6/q6voice-dai.c b/sound/soc/qcom/qdsp6/q6voice-dai-main.c
-similarity index 77%
+similarity index 74%
 rename from sound/soc/qcom/qdsp6/q6voice-dai.c
 rename to sound/soc/qcom/qdsp6/q6voice-dai-main.c
-index b90905f..3a3c744 100644
+index b90905f..1e3207d 100644
 --- a/sound/soc/qcom/qdsp6/q6voice-dai.c
 +++ b/sound/soc/qcom/qdsp6/q6voice-dai-main.c
 @@ -3,14 +3,26 @@
@@ -496,12 +490,44 @@ index b90905f..3a3c744 100644
  }
  
  static const struct of_device_id q6voice_dai_device_id[] = {
+@@ -366,7 +472,30 @@ static struct platform_driver q6voice_dai_platform_driver = {
+ 	},
+ 	.probe = q6voice_dai_probe,
+ };
+-module_platform_driver(q6voice_dai_platform_driver);
++
++static int __init q6voice_dai_init(void)
++{
++	int ret;
++
++	if (of_machine_is_compatible("lenovo,cd-18781y")) {
++		ret = q6voice_voip_register_restart();
++		if (ret)
++			return ret;
++	}
++
++	ret = platform_driver_register(&q6voice_dai_platform_driver);
++	if (ret)
++		q6voice_voip_unregister_restart();
++	return ret;
++}
++module_init(q6voice_dai_init);
++
++static void __exit q6voice_dai_exit(void)
++{
++	platform_driver_unregister(&q6voice_dai_platform_driver);
++	q6voice_voip_unregister_restart();
++}
++module_exit(q6voice_dai_exit);
+ 
+ MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
+ MODULE_DESCRIPTION("Q6Voice DAI driver");
 diff --git a/sound/soc/qcom/qdsp6/q6voice-voip.c b/sound/soc/qcom/qdsp6/q6voice-voip.c
 new file mode 100644
-index 0000000..25d6b07
+index 0000000..032f862
 --- /dev/null
 +++ b/sound/soc/qcom/qdsp6/q6voice-voip.c
-@@ -0,0 +1,1227 @@
+@@ -0,0 +1,1314 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <crypto/sha2.h>
@@ -511,6 +537,8 @@ index 0000000..25d6b07
 +#include <linux/hex.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
++#include <linux/notifier.h>
++#include <linux/remoteproc/qcom_rproc.h>
 +#include <linux/sizes.h>
 +#include <linux/slab.h>
 +#include <linux/unaligned.h>
@@ -751,6 +779,7 @@ index 0000000..25d6b07
 +	bool cvp_enabled;
 +	bool started;
 +	bool unknown_session;
++	bool module_pinned;
 +	bool client_registered;
 +	bool active;
 +	bool ready;
@@ -764,6 +793,9 @@ index 0000000..25d6b07
 +	struct work_struct period_work;
 +	struct delayed_work watchdog;
 +};
++
++static DEFINE_MUTEX(voip_quarantine_lock);
++static struct q6voice_voip *voip_quarantined;
 +
 +static struct voip_region voip_region(dma_addr_t addr, size_t size)
 +{
@@ -911,7 +943,6 @@ index 0000000..25d6b07
 +	if (!mem->area)
 +		return -ENOMEM;
 +
-+	get_device(v->dev);
 +	return 0;
 +}
 +
@@ -921,7 +952,6 @@ index 0000000..25d6b07
 +		return;
 +	memzero_explicit(mem->area, VOIP_PAGE + mem->size);
 +	dma_free_coherent(v->dev, VOIP_PAGE + mem->size, mem->area, mem->addr);
-+	put_device(v->dev);
 +	memset(mem, 0, sizeof(*mem));
 +}
 +
@@ -1078,6 +1108,65 @@ index 0000000..25d6b07
 +	return false;
 +}
 +
++#if IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON)
++static void voip_free_reset_mapping(struct q6voice_voip *v, struct voip_mapping *mem)
++{
++	mem->handle = 0;
++	mem->unknown = false;
++	voip_free(v, mem);
++}
++
++static int voip_lpass_notify(struct notifier_block *nb, unsigned long event, void *data)
++{
++	struct q6voice_voip *v;
++	unsigned int i;
++
++	/* APR removal alone does not establish that the DSP stopped using DMA. */
++	if (event != QCOM_SSR_AFTER_SHUTDOWN)
++		return NOTIFY_DONE;
++
++	mutex_lock(&voip_quarantine_lock);
++	v = voip_quarantined;
++	voip_quarantined = NULL;
++	mutex_unlock(&voip_quarantine_lock);
++	if (!v)
++		return NOTIFY_DONE;
++
++	voip_free_reset_mapping(v, &v->oob);
++	voip_free_reset_mapping(v, &v->readback);
++	for (i = 0; i < ARRAY_SIZE(v->cal); i++)
++		voip_free_reset_mapping(v, &v->cal[i].mem);
++	dev_info(v->dev, "Released stale VoIP mappings after ADSP shutdown\n");
++	put_device(v->dev);
++	kfree(v);
++	module_put(THIS_MODULE);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block voip_lpass_nb = {
++	.notifier_call = voip_lpass_notify,
++};
++static void *voip_lpass_cookie;
++#endif
++
++int q6voice_voip_register_restart(void)
++{
++#if IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON)
++	voip_lpass_cookie = qcom_register_ssr_notifier("lpass", &voip_lpass_nb);
++	return PTR_ERR_OR_ZERO(voip_lpass_cookie);
++#else
++	return -ENODEV;
++#endif
++}
++
++void q6voice_voip_unregister_restart(void)
++{
++#if IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON)
++	if (voip_lpass_cookie)
++		qcom_unregister_ssr_notifier(voip_lpass_cookie, &voip_lpass_nb);
++#endif
++}
++
 +static void voip_destroy(struct q6voice_voip *v, enum q6voice_service_type type)
 +{
 +	if (v->handle[type] && !voip_simple(v, type, VSS_DESTROY))
@@ -1163,7 +1252,13 @@ index 0000000..25d6b07
 +		}
 +	}
 +
-+	return voip_owned(v) ? -EIO : 0;
++	if (voip_owned(v))
++		return -EIO;
++	if (v->module_pinned) {
++		v->module_pinned = false;
++		module_put(THIS_MODULE);
++	}
++	return 0;
 +}
 +
 +static int voip_start(struct q6voice_voip *v)
@@ -1203,6 +1298,9 @@ index 0000000..25d6b07
 +	ret = q6voice_voip_generation(&i);
 +	if (ret)
 +		return ret;
++	if (!try_module_get(THIS_MODULE))
++		return -ENODEV;
++	v->module_pinned = true;
 +	WRITE_ONCE(v->generation, i);
 +	spin_lock_irqsave(&v->lock, flags);
 +	v->await_capture = false;
@@ -1526,12 +1624,22 @@ index 0000000..25d6b07
 +	mutex_lock(&v->mutex);
 +	poisoned = !!voip_stop(v);
 +	mutex_unlock(&v->mutex);
-+	if (v->client_registered)
-+		q6voice_voip_unregister(&v->client, poisoned);
 +	cancel_delayed_work_sync(&v->watchdog);
 +	cancel_work_sync(&v->period_work);
-+	if (poisoned)
-+		dev_crit(v->dev, "VoIP teardown incomplete; DSP mappings retained until reboot\n");
++
++	mutex_lock(&voip_quarantine_lock);
++	if (poisoned) {
++		dev_warn(v->dev, "VoIP teardown incomplete; retaining mappings until ADSP shutdown\n");
++		voip_quarantined = v;
++	}
++	if (v->client_registered)
++		q6voice_voip_unregister(&v->client);
++	mutex_unlock(&voip_quarantine_lock);
++
++	if (!poisoned) {
++		put_device(v->dev);
++		kfree(v);
++	}
 +}
 +
 +struct q6voice_voip *q6voice_voip_create(struct device *dev)
@@ -1539,10 +1647,10 @@ index 0000000..25d6b07
 +	struct q6voice_voip *v;
 +	int ret;
 +
-+	v = devm_kzalloc(dev, sizeof(*v), GFP_KERNEL);
++	v = kzalloc_obj(*v);
 +	if (!v)
 +		return ERR_PTR(-ENOMEM);
-+	v->dev = dev;
++	v->dev = get_device(dev);
 +	v->client.receive = voip_receive;
 +	mutex_init(&v->mutex);
 +	spin_lock_init(&v->lock);
@@ -1614,9 +1722,14 @@ index 0000000..25d6b07
 +		return ret;
 +	mutex_lock(&v->mutex);
 +	if (!v->client_registered) {
-+		ret = dma_set_mask_and_coherent(v->dev, DMA_BIT_MASK(32));
-+		if (!ret)
-+			ret = q6voice_voip_register(&v->client);
++		guard(mutex)(&voip_quarantine_lock);
++		if (voip_quarantined) {
++			ret = -EIO;
++		} else {
++			ret = dma_set_mask_and_coherent(v->dev, DMA_BIT_MASK(32));
++			if (!ret)
++				ret = q6voice_voip_register(&v->client);
++		}
 +		if (!ret)
 +			v->client_registered = true;
 +	}
@@ -1731,10 +1844,10 @@ index 0000000..25d6b07
 +}
 diff --git a/sound/soc/qcom/qdsp6/q6voice-voip.h b/sound/soc/qcom/qdsp6/q6voice-voip.h
 new file mode 100644
-index 0000000..ecdcec1
+index 0000000..55b87b9
 --- /dev/null
 +++ b/sound/soc/qcom/qdsp6/q6voice-voip.h
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,20 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _Q6VOICE_VOIP_H
 +#define _Q6VOICE_VOIP_H
@@ -1743,6 +1856,8 @@ index 0000000..ecdcec1
 +struct snd_pcm_substream;
 +struct snd_soc_pcm_runtime;
 +
++int q6voice_voip_register_restart(void);
++void q6voice_voip_unregister_restart(void);
 +struct q6voice_voip *q6voice_voip_create(struct device *dev);
 +int q6voice_voip_pcm_new(struct q6voice_voip *v, struct snd_soc_pcm_runtime *rtd);
 +void q6voice_voip_pcm_free(struct q6voice_voip *v);
