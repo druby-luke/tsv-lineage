@@ -11,8 +11,8 @@ not change the codec MIC mux or speaker gain controls.
 Both PCM directions must be prepared before capture START. Capture
 owns the voice session so playback alone cannot run the mic. The
 playback PCM can start in either order; its idle input is silence.
-Discard uplink during setup, require CVP Fluence readback and valid
-OOB events in both directions, and report a transport stall as XRUN.
+Discard uplink during setup, require valid OOB events in both
+directions, and report a transport stall as XRUN.
 Free DSP-visible pages after acknowledged teardown and unmap. If
 ownership is uncertain, quarantine the graph and its mappings until
 remoteproc confirms LPASS shutdown. An APR disconnect alone does not
@@ -20,11 +20,14 @@ release the mappings.
 
 Use the Lenovo factory ACDB 43/14 speakerphone tables, verified by
 SHA-256 before registration. The four raw .bin tables and three .cols
-files are requested from thinksmart/fluence/voip-*. Use the factory TX
-topology 0x10f74 and the June 2 LineageOS 15.1 RX topology 0x10f8b.
-The factory database returns RX 0x10f70 (NONE) for this device pair;
-that graph passed duplex PCM but rejected Fluence readback on mainline.
-Keep the factory calibration unchanged. No experiment switch is required.
+files are requested from thinksmart/fluence/voip-*. Use the factory
+TX topology 0x10f74 and RX topology 0x10f70 (NONE) for this device pair.
+Controlled Fluence on/off measurements confirmed TX echo suppression
+with this RX graph even though the RTAC GET returned ADSP_EFAILED.
+Accept that specific APR basic response as unreadable, not disabled.
+Transport errors, other DSP errors, and invalid or disabled readback
+still fail setup. Keep the factory calibration unchanged; it does not
+include calibration for the extra stages in the 15.1 RX graph 0x10f8b.
 
 Source: Lenovo CD-18781Y 201218.2018 OSS voice APR protocol and local
         ThinkSmart June 2 LineageOS 15.1 APR/RTAC observations.
@@ -38,9 +41,9 @@ Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
  sound/soc/qcom/qdsp6/q6voice-common.c              |  108 +-
  sound/soc/qcom/qdsp6/q6voice-common.h              |   12 +
  .../qdsp6/{q6voice-dai.c => q6voice-dai-main.c}    |  157 ++-
- sound/soc/qcom/qdsp6/q6voice-voip.c                | 1314 ++++++++++++++++++++
+ sound/soc/qcom/qdsp6/q6voice-voip.c                | 1324 ++++++++++++++++++++
  sound/soc/qcom/qdsp6/q6voice-voip.h                |   20 +
- 9 files changed, 1609 insertions(+), 16 deletions(-)
+ 9 files changed, 1619 insertions(+), 16 deletions(-)
 
 diff --git a/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts b/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
 index 66e4044..4829c96 100644
@@ -524,10 +527,10 @@ index b90905f..1e3207d 100644
  MODULE_DESCRIPTION("Q6Voice DAI driver");
 diff --git a/sound/soc/qcom/qdsp6/q6voice-voip.c b/sound/soc/qcom/qdsp6/q6voice-voip.c
 new file mode 100644
-index 0000000..032f862
+index 0000000..f4a484c
 --- /dev/null
 +++ b/sound/soc/qcom/qdsp6/q6voice-voip.c
-@@ -0,0 +1,1314 @@
+@@ -0,0 +1,1324 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <crypto/sha2.h>
@@ -556,6 +559,7 @@ index 0000000..032f862
 +#define VOIP_PAGE		4096
 +#define VOIP_READBACK_SIZE	SZ_32K
 +#define VOIP_COLS_MAX		324
++#define VOIP_ADSP_EFAILED	0x1
 +#define VOIP_CMD_TIMEOUT	msecs_to_jiffies(300)
 +#define VOIP_IO_TIMEOUT		msecs_to_jiffies(500)
 +#define VOIP_DUPLEX_TIMEOUT	msecs_to_jiffies(2000)
@@ -597,7 +601,7 @@ index 0000000..032f862
 +#define VSS_TX_PORT			0x1005
 +#define VSS_RX_PORT			0x1006
 +#define VSS_TX_FLUENCE			0x00010f74
-+#define VSS_RX_SPEAKER			0x00010f8b
++#define VSS_RX_SPEAKER_NONE		0x00010f70
 +#define VSS_EC_INTERNAL			0x00010f7c
 +#define VSS_FLUENCE_MODULE		0x00010f0a
 +#define VSS_FLUENCE_ENABLE		0x00010e00
@@ -759,6 +763,7 @@ index 0000000..032f862
 +	u32 status;
 +	u32 value;
 +	u16 source;
++	bool basic_result;
 +};
 +
 +struct q6voice_voip {
@@ -892,6 +897,7 @@ index 0000000..032f862
 +
 +	reply->status = status;
 +	reply->value = value;
++	reply->basic_result = data->hdr.opcode == APR_BASIC_RSP_RESULT;
 +	reply->command = 0;
 +	complete(&v->completion);
 +}
@@ -1077,6 +1083,13 @@ index 0000000..032f862
 +	cmd.param = cpu_to_le32(VSS_FLUENCE_ENABLE);
 +	ret = voip_command(v, Q6VOICE_SERVICE_CVP, VSS_CVP_GET, &cmd, sizeof(cmd),
 +			   VSS_CVP_GET_RSP, NULL);
++	/* The stock RX graph can run Fluence even though RTAC GET is rejected. */
++	if (ret == -EREMOTEIO && READ_ONCE(v->reply.basic_result) &&
++	    READ_ONCE(v->reply.status) == VOIP_ADSP_EFAILED) {
++		dev_info_ratelimited(v->dev,
++				     "ThinkSmart VoIP Fluence status unreadable on stock RX topology\n");
++		return 0;
++	}
 +	if (ret)
 +		return ret;
 +
@@ -1276,7 +1289,7 @@ index 0000000..032f862
 +		.tx_port = cpu_to_le16(VSS_TX_PORT),
 +		.tx_topology = cpu_to_le32(VSS_TX_FLUENCE),
 +		.rx_port = cpu_to_le16(VSS_RX_PORT),
-+		.rx_topology = cpu_to_le32(VSS_RX_SPEAKER),
++		.rx_topology = cpu_to_le32(VSS_RX_SPEAKER_NONE),
 +		.profile = cpu_to_le32(VSS_NETWORK_NONE),
 +		.ec_mode = cpu_to_le32(VSS_EC_INTERNAL),
 +		.ec_port = cpu_to_le16(0xffff),

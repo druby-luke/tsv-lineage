@@ -15,6 +15,9 @@ service vendor.thinksmart-fluence /vendor/bin/thinksmart_fluence_listener
     capabilities
     disabled
 
+on load_persist_props_action && property:persist.vendor.thinksmart.fluence.enabled=true
+    start vendor.thinksmart-fluence
+
 on property:init.svc.vendor.thinksmart-fluence=restarting
     setprop vendor.thinksmart.fluence.ready false
 
@@ -37,7 +40,6 @@ on late-fs
     mount_all /vendor/etc/fstab.thinksmart --late
 
 on post-fs-data
-    start vendor.thinksmart-fluence
     # modules.load probes VCNL4200 before BMA253 to retain iio:device0.
     # Lenovo DSP profile: 75 mA setting, two pulses, 8T (driver ABI encoding).
     wait /sys/devices/platform/i2c-sensors/i2c-0/0-0051/iio:device0/in_proximity_integration_time 10

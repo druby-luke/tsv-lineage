@@ -108,6 +108,7 @@ PRODUCT_SYSTEM_PROPERTIES += \
     sys.use_memfd=true
 
 PRODUCT_VENDOR_PROPERTIES += \
+    persist.vendor.thinksmart.fluence.enabled=true \
     ro.hardware.camera=libcamera \
     ro.vendor.qcom.soc.enable_modem_services=0 \
     vendor.powerhal.disp.idle_support=0 \

@@ -15,17 +15,28 @@ or failed session setup use the normal audio path. The
 [VoIP patch header](../../patches/kernel/mainline/msm8953-mainline/0072-asoc-qcom-thinksmart-voip.patch)
 documents the topology choice.
 
+## Disable Fluence
+
+Fluence is enabled by default. From a root shell, run
+`setprop persist.vendor.thinksmart.fluence.enabled false` and reboot.
+The listener stays stopped, so TinyHAL uses the normal mic and speaker
+paths. The ALSA endpoints remain registered. To re-enable Fluence, set the
+same property to `true` and reboot again.
+
 ## Check that Fluence is active
 
 `getprop vendor.thinksmart.fluence.ready` confirms listener registration,
 not active processing. Check the kernel log while recording:
 
-- Recognition: `ThinkSmart Fluence enabled on COPP`
-- Speakerphone: `ThinkSmart VoIP CVP ... reports Fluence enabled`
+- Recognition: `ThinkSmart Fluence enabled on COPP` confirms DSP readback.
+- Speakerphone: `ThinkSmart VoIP Fluence status unreadable on stock RX topology`
+  means duplex setup succeeded but the DSP rejected the status query. It does
+  not mean Fluence is disabled. A positive readback, when available, logs
+  `ThinkSmart VoIP CVP ... reports Fluence enabled`.
 
-These messages confirm the DSP reported Fluence enabled. Verify speakerphone
-with audio in both directions; readback alone does not measure speech
-quality, simultaneous speech, or wake-word accuracy.
+Verify speakerphone with audio in both directions and check for echo in
+the captured uplink. Readback alone does not measure speech quality,
+simultaneous speech, or wake-word accuracy.
 
 The experimental WebRTC fallback runs only for single-client mono
 `VOICE_COMMUNICATION` with the built-in mic and a speaker reference when the
