@@ -81,6 +81,20 @@ verifies the calibrated output. Use this converter rather than a prebuilt RCA:
 the generated profiles keep the amp soft-muted until the playback DAI starts.
 It requires a complete checksum match and refuses an existing output directory.
 
+For [211116.114](config/firmware-CD_18781Y.211116.114.sha256), the source is
+`ota.211116.1637047970.V114-user.zip` (SHA-256:
+`c41625b1ce3ee125841a524f8f7d80c166bff2937da328b5badf54ca38b1bf29`).
+Use `firmware-update/NON-HLOS.bin` as the modem image and reconstruct the raw
+vendor image from `vendor.transfer.list` and `vendor.new.dat.br` for `--stock`.
+The OTA does not include the separate DSP partition image used for Fluence.
+
+For the [mixed 211116.114 profile](config/firmware-CD_18781Y.211116.114-v111-adsp-wifi.sha256),
+extract each release separately first. Use the complete `adsp.*` set and
+`ath10k/QCA9379/hw1.0/firmware-sdio-5.bin` from `210507.111`, which has newer
+Lenovo ADSP and Wi-Fi builds. Use the 211116.114 outputs for the other paths.
+Run `sha256sum -c` against the mixed profile from the assembled firmware
+directory before building.
+
 For another stock version, put `--allow-unknown` before `--stock` or
 `--android-vendor` to bypass known-set checksums with a warning. Missing or empty
 files still fail, and the calibrated speaker RCA checksum cannot be bypassed.
