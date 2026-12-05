@@ -1,0 +1,2 @@
+persist.vendor.thinksmart.fluence.enabled u:object_r:vendor_thinksmart_fluence_enabled_prop:s0 exact enum true false
+vendor.thinksmart.fluence.ready u:object_r:vendor_thinksmart_fluence_ready_prop:s0 exact bool

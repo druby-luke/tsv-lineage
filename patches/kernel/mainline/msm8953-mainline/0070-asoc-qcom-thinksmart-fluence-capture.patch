@@ -1,0 +1,744 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Wed, 02 Dec 2026 18:12:58 -0800
+Subject: [PATCH] ASoC: qcom: route ThinkSmart recognition through Fluence
+
+Select the calibrated dual-mic topology on the ThinkSmart capture frontend
+only when requested via the board mixer. After ADM matrix routing, load and
+verify the stock recognition calibration, send it through Q6ASM PCM DMA,
+and require DSP enable readback. Retry a raw microphone COPP if Fluence
+fails; leave other routes alone.
+
+Source: local ThinkSmart View ADSP bring-up.
+Reference: https://github.com/salaman/tsv-lineage/issues/19
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+---
+ sound/soc/qcom/qdsp6/q6adm.c     | 400 +++++++++++++++++++++++++++++++++++++--
+ sound/soc/qcom/qdsp6/q6adm.h     |   1 +
+ sound/soc/qcom/qdsp6/q6routing.c |  85 +++++++--
+ 3 files changed, 459 insertions(+), 27 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6adm.c b/sound/soc/qcom/qdsp6/q6adm.c
+index db0ae71..21544b1 100644
+--- a/sound/soc/qcom/qdsp6/q6adm.c
++++ b/sound/soc/qcom/qdsp6/q6adm.c
+@@ -2,7 +2,10 @@
+ // Copyright (c) 2011-2017, The Linux Foundation. All rights reserved.
+ // Copyright (c) 2018, Linaro Limited
+ 
++#include <crypto/sha2.h>
+ #include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/firmware.h>
+ #include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/kref.h>
+@@ -11,8 +14,10 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/sched.h>
++#include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/apr.h>
++#include <linux/unaligned.h>
+ #include <linux/wait.h>
+ #include <sound/asound.h>
+ #include "q6adm.h"
+@@ -25,6 +30,22 @@
+ #define ADM_CMDRSP_DEVICE_OPEN_V5	0x00010329
+ #define ADM_CMD_DEVICE_CLOSE_V5		0x00010327
+ #define ADM_CMD_MATRIX_MAP_ROUTINGS_V5	0x00010325
++#define ADM_CMD_GET_PP_PARAMS_V5	0x0001032a
++#define ADM_CMDRSP_GET_PP_PARAMS_V5	0x0001032b
++#define ADM_CMD_SHARED_MEM_MAP		0x00010322
++#define ADM_RSP_SHARED_MEM_MAP		0x00010323
++#define ADM_CMD_SHARED_MEM_UNMAP	0x00010324
++#define ADM_CMD_SET_PP_PARAMS_V5		0x00010328
++
++#define FLUENCE_MIC_PORT			0x1005
++#define FLUENCE_SPEAKER_PORT		0x1006
++#define FLUENCE_FLUENCE_MODULE		0x00010f0a
++#define FLUENCE_FLUENCE_ENABLE		0x00010e00
++#define FLUENCE_AUDPROC_SIZE		7428
++#define FLUENCE_AUDPROC_FIRMWARE	"thinksmart/fluence/recognition-audproc.bin"
++#define ADM_SHMEM8_4K_POOL		3
++
++MODULE_FIRMWARE(FLUENCE_AUDPROC_FIRMWARE);
+ 
+ #define TIMEOUT_MS 1000
+ #define RESET_COPP_ID 99
+@@ -45,6 +66,11 @@ struct q6copp {
+ 	int channels;
+ 	int app_type;
+ 	int acdb_id;
++	bool fluence_map_invalid;
++	bool fluence_calibrated;
++	u32 fluence_memory_cmd;
++	u32 fluence_map_handle;
++	u32 fluence_enabled;
+ 
+ 	struct aprv2_ibasic_rsp_result_t result;
+ 	struct kref refcount;
+@@ -62,6 +88,8 @@ struct q6adm {
+ 	spinlock_t copps_list_lock;
+ 	struct aprv2_ibasic_rsp_result_t result;
+ 	struct mutex lock;
++	struct mutex fluence_calibration_lock;
++	bool fluence_dma_uncertain;
+ 	wait_queue_head_t matrix_map_wait;
+ };
+ 
+@@ -77,6 +105,28 @@ struct q6adm_cmd_device_open_v5 {
+ 	u8 dev_channel_mapping[8];
+ } __packed;
+ 
++struct q6adm_cmd_get_pp_params_v5 {
++	__le32 addr_low;
++	__le32 addr_high;
++	__le32 map_handle;
++	__le32 module;
++	__le32 param;
++	__le16 max_size;
++	__le16 reserved;
++} __packed;
++
++struct q6adm_fluence_enable_v5 {
++	__le32 module;
++	__le32 param;
++	__le16 size;
++	__le16 reserved;
++	__le32 enabled;
++} __packed;
++
++static_assert(sizeof(struct q6adm_cmd_device_open_v5) == 28);
++static_assert(sizeof(struct q6adm_cmd_get_pp_params_v5) == 24);
++static_assert(sizeof(struct q6adm_fluence_enable_v5) == 16);
++
+ struct q6adm_cmd_matrix_map_routings_v5 {
+ 	u32 matrix_id;
+ 	u32 num_sessions;
+@@ -119,6 +169,7 @@ static int q6adm_apr_send_copp_pkt(struct q6adm *adm, struct q6copp *copp,
+ 	mutex_lock(&adm->lock);
+ 	copp->result.opcode = 0;
+ 	copp->result.status = 0;
++	WRITE_ONCE(copp->fluence_memory_cmd, opcode);
+ 	ret = apr_send_pkt(adm->apr, pkt);
+ 	if (ret < 0) {
+ 		dev_err(dev, "Failed to send APR packet\n");
+@@ -147,6 +198,7 @@ static int q6adm_apr_send_copp_pkt(struct q6adm *adm, struct q6copp *copp,
+ 	}
+ 
+ err:
++	WRITE_ONCE(copp->fluence_memory_cmd, 0);
+ 	mutex_unlock(&adm->lock);
+ 	return ret;
+ }
+@@ -168,6 +220,205 @@ static int q6adm_device_close(struct q6adm *adm, struct q6copp *copp,
+ 	return q6adm_apr_send_copp_pkt(adm, copp, &close, 0);
+ }
+ 
++static int q6adm_get_fluence_enable(struct q6adm *adm, struct q6copp *copp)
++{
++	struct {
++		struct apr_pkt hdr;
++		struct q6adm_cmd_get_pp_params_v5 params;
++	} __packed pkt = {
++		.hdr.hdr = {
++			.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
++						   APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER),
++			.pkt_size = sizeof(pkt),
++			.src_port = q6afe_get_port_id(copp->afe_port),
++			.dest_port = copp->id,
++			.token = copp->afe_port << 16 | copp->copp_idx,
++			.opcode = ADM_CMD_GET_PP_PARAMS_V5,
++		},
++		.params = {
++			.module = cpu_to_le32(FLUENCE_FLUENCE_MODULE),
++			.param = cpu_to_le32(FLUENCE_FLUENCE_ENABLE),
++			.max_size = cpu_to_le16(sizeof(struct q6adm_fluence_enable_v5)),
++		},
++	};
++
++	/* A zero map handle requests the small response inline. */
++	return q6adm_apr_send_copp_pkt(adm, copp, &pkt.hdr, ADM_CMDRSP_GET_PP_PARAMS_V5);
++}
++
++static int q6adm_fluence_map_calibration(struct q6adm *adm, struct q6copp *copp,
++				      dma_addr_t addr, size_t size)
++{
++	struct {
++		struct apr_pkt hdr;
++		__le16 pool_id;
++		__le16 regions;
++		__le32 property;
++		__le32 addr_low;
++		__le32 addr_high;
++		__le32 size;
++	} __packed pkt = {
++		.hdr.hdr = {
++			.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
++						   APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER),
++			.pkt_size = sizeof(pkt),
++			.token = copp->afe_port << 16 | copp->copp_idx,
++			.opcode = ADM_CMD_SHARED_MEM_MAP,
++		},
++		.pool_id = cpu_to_le16(ADM_SHMEM8_4K_POOL),
++		.regions = cpu_to_le16(1),
++		.addr_low = cpu_to_le32(lower_32_bits(addr)),
++		.addr_high = cpu_to_le32(upper_32_bits(addr)),
++		.size = cpu_to_le32(size),
++	};
++
++	copp->fluence_map_handle = 0;
++	copp->fluence_map_invalid = false;
++	return q6adm_apr_send_copp_pkt(adm, copp, &pkt.hdr, ADM_RSP_SHARED_MEM_MAP);
++}
++
++static int q6adm_fluence_unmap_calibration(struct q6adm *adm, struct q6copp *copp)
++{
++	struct {
++		struct apr_pkt hdr;
++		__le32 handle;
++	} __packed pkt = {
++		.hdr.hdr = {
++			.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
++						   APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER),
++			.pkt_size = sizeof(pkt),
++			.token = copp->afe_port << 16 | copp->copp_idx,
++			.opcode = ADM_CMD_SHARED_MEM_UNMAP,
++		},
++		.handle = cpu_to_le32(copp->fluence_map_handle),
++	};
++
++	return q6adm_apr_send_copp_pkt(adm, copp, &pkt.hdr, 0);
++}
++
++static int q6adm_fluence_send_calibration(struct q6adm *adm, struct q6copp *copp,
++				       dma_addr_t addr)
++{
++	struct {
++		struct apr_pkt hdr;
++		__le32 addr_low;
++		__le32 addr_high;
++		__le32 handle;
++		__le32 size;
++	} __packed pkt = {
++		.hdr.hdr = {
++			.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
++						   APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER),
++			.pkt_size = sizeof(pkt),
++			.src_port = q6afe_get_port_id(copp->afe_port),
++			.dest_port = copp->id,
++			.token = copp->afe_port << 16 | copp->copp_idx,
++			.opcode = ADM_CMD_SET_PP_PARAMS_V5,
++		},
++		.addr_low = cpu_to_le32(lower_32_bits(addr)),
++		.addr_high = cpu_to_le32(upper_32_bits(addr)),
++		.handle = cpu_to_le32(copp->fluence_map_handle),
++		.size = cpu_to_le32(FLUENCE_AUDPROC_SIZE),
++	};
++
++	return q6adm_apr_send_copp_pkt(adm, copp, &pkt.hdr, 0);
++}
++
++static int q6adm_fluence_calibrate(struct q6adm *adm, struct q6copp *copp)
++{
++	static const u8 expected[SHA256_DIGEST_SIZE] = {
++		0xe3, 0x62, 0x70, 0x78, 0x8c, 0x59, 0x17, 0x1a,
++		0x2b, 0xb4, 0xfe, 0xf9, 0x9e, 0x00, 0x2e, 0xdc,
++		0x63, 0x6f, 0x81, 0x01, 0x95, 0x0b, 0xe0, 0x1b,
++		0xea, 0x3b, 0xfc, 0xe8, 0xac, 0x24, 0x8c, 0x80,
++	};
++	const size_t size = PAGE_ALIGN(FLUENCE_AUDPROC_SIZE);
++	const struct firmware *firmware;
++	struct platform_device *pcm;
++	struct device_node *node;
++	u8 digest[SHA256_DIGEST_SIZE];
++	dma_addr_t dma;
++	void *buf;
++	int ret, unmap;
++
++	guard(mutex)(&adm->fluence_calibration_lock);
++	if (adm->fluence_dma_uncertain)
++		return -EBUSY;
++
++	ret = request_firmware_direct(&firmware, FLUENCE_AUDPROC_FIRMWARE, adm->dev);
++	if (ret)
++		return ret;
++	if (firmware->size != FLUENCE_AUDPROC_SIZE) {
++		ret = -EINVAL;
++		goto release_firmware;
++	}
++	sha256(firmware->data, firmware->size, digest);
++	if (memcmp(digest, expected, sizeof(digest))) {
++		ret = -EBADMSG;
++		goto release_firmware;
++	}
++
++	node = of_find_compatible_node(NULL, NULL, "qcom,q6asm-dais");
++	if (!node) {
++		ret = -ENODEV;
++		goto release_firmware;
++	}
++	pcm = of_find_device_by_node(node);
++	of_node_put(node);
++	if (!pcm) {
++		ret = -ENODEV;
++		goto release_firmware;
++	}
++	/* This board's PCM DMA uses an untagged 32-bit bus address. */
++	if (of_property_present(pcm->dev.of_node, "iommus")) {
++		ret = -EOPNOTSUPP;
++		goto put_device;
++	}
++	buf = dma_alloc_coherent(&pcm->dev, size, &dma, GFP_KERNEL);
++	if (!buf) {
++		ret = -ENOMEM;
++		goto put_device;
++	}
++	if (!IS_ALIGNED(dma, SZ_4K) || dma > U32_MAX - size) {
++		ret = -ERANGE;
++		goto free_dma;
++	}
++	memcpy(buf, firmware->data, firmware->size);
++	dma_wmb();
++	ret = q6adm_fluence_map_calibration(adm, copp, dma, size);
++	dev_dbg(adm->dev, "Fluence AUDPROC map=%d handle=%#x bytes=%zu\n",
++		min(ret, 0), copp->fluence_map_handle, size);
++	if (ret == -ETIMEDOUT || copp->fluence_map_invalid)
++		goto pin_dma;
++	if (ret < 0)
++		goto free_dma;
++
++	ret = q6adm_fluence_send_calibration(adm, copp, dma);
++	dev_dbg(adm->dev, "Fluence AUDPROC set=%d copp=%d ACDB=41 app=0x11132 bytes=%u\n",
++		min(ret, 0), copp->id, FLUENCE_AUDPROC_SIZE);
++	unmap = q6adm_fluence_unmap_calibration(adm, copp);
++	dev_dbg(adm->dev, "Fluence AUDPROC unmap=%d\n", min(unmap, 0));
++	if (unmap < 0) {
++		ret = unmap;
++		goto pin_dma;
++	}
++	dma_rmb();
++free_dma:
++	dma_free_coherent(&pcm->dev, size, buf, dma);
++put_device:
++	put_device(&pcm->dev);
++release_firmware:
++	release_firmware(firmware);
++	return min(ret, 0);
++pin_dma:
++	/* Without a confirmed unmap the DSP may still access this buffer. */
++	adm->fluence_dma_uncertain = true;
++	__module_get(THIS_MODULE);
++	dev_err(adm->dev, "Calibration DMA lifetime uncertain; retaining buffer until reboot\n");
++	release_firmware(firmware);
++	return ret < 0 ? ret : -EPROTO;
++}
++
+ static void q6adm_free_copp(struct kref *ref)
+ {
+ 	struct q6copp *c = container_of(ref, struct q6copp, refcount);
+@@ -175,9 +426,11 @@ static void q6adm_free_copp(struct kref *ref)
+ 	unsigned long flags;
+ 	int ret;
+ 
+-	ret = q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
+-	if (ret < 0)
+-		dev_err(adm->dev, "Failed to close copp %d\n", ret);
++	if (c->id != INVALID_COPP_ID) {
++		ret = q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
++		if (ret < 0)
++			dev_err(adm->dev, "Failed to close copp %d\n", ret);
++	}
+ 
+ 	spin_lock_irqsave(&adm->copps_list_lock, flags);
+ 	clear_bit(c->copp_idx, &adm->copp_bitmap[c->afe_port]);
+@@ -212,11 +465,43 @@ static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 
+ 	switch (hdr->opcode) {
+ 	case APR_BASIC_RSP_RESULT: {
++		if (data->payload_size < sizeof(*result))
++			return -EPROTO;
+ 		if (result->status != 0) {
+ 			dev_err(&adev->dev, "cmd = 0x%x return error = 0x%x\n",
+ 				result->opcode, result->status);
+ 		}
+ 		switch (result->opcode) {
++		case ADM_CMD_SHARED_MEM_MAP:
++			if (!result->status)
++				break;
++			fallthrough;
++		case ADM_CMD_SHARED_MEM_UNMAP:
++		case ADM_CMD_SET_PP_PARAMS_V5:
++			copp = q6adm_find_copp(adm, port_idx, copp_idx);
++			if (copp) {
++				if (copp->topology == THINKSMART_FLUENCE_TOPOLOGY &&
++				    READ_ONCE(copp->fluence_memory_cmd) == result->opcode) {
++					copp->result = *result;
++					wake_up(&copp->wait);
++				}
++				kref_put(&copp->refcount, q6adm_free_copp);
++			}
++			break;
++		case ADM_CMD_GET_PP_PARAMS_V5:
++			/* Only the dedicated response carries parameter data. */
++			if (!result->status)
++				break;
++			copp = q6adm_find_copp(adm, port_idx, copp_idx);
++			if (copp) {
++				if (copp->topology == THINKSMART_FLUENCE_TOPOLOGY &&
++				    READ_ONCE(copp->fluence_memory_cmd) == result->opcode) {
++					copp->result = *result;
++					wake_up(&copp->wait);
++				}
++				kref_put(&copp->refcount, q6adm_free_copp);
++			}
++			break;
+ 		case ADM_CMD_DEVICE_OPEN_V5:
+ 		case ADM_CMD_DEVICE_CLOSE_V5:
+ 			list_for_each_entry(copp, &adm->copps_list, node) {
+@@ -250,20 +535,62 @@ static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 		if (!copp)
+ 			return 0;
+ 
+-		if (open->copp_id == INVALID_COPP_ID) {
+-			dev_err(&adev->dev, "Invalid coppid rxed %d\n",
+-				open->copp_id);
++		if (data->payload_size < sizeof(*open))
+ 			copp->result.status = ADSP_EBADPARAM;
++		else if (open->status || open->copp_id == INVALID_COPP_ID)
++			copp->result.status = open->status ?: ADSP_EBADPARAM;
++		else
++			copp->id = open->copp_id;
++		copp->result.opcode = hdr->opcode;
++		wake_up(&copp->wait);
++		kref_put(&copp->refcount, q6adm_free_copp);
++	}
++	break;
++	case ADM_RSP_SHARED_MEM_MAP:
++		copp = q6adm_find_copp(adm, port_idx, copp_idx);
++		if (!copp)
++			return 0;
++		if (READ_ONCE(copp->fluence_memory_cmd) == ADM_CMD_SHARED_MEM_MAP) {
++			copp->fluence_map_handle = data->payload_size == sizeof(u32) ?
++				get_unaligned_le32(data->payload) : 0;
++			copp->fluence_map_invalid = !copp->fluence_map_handle;
++			copp->result.status = copp->fluence_map_invalid ? ADSP_EBADPARAM : 0;
++			copp->result.opcode = hdr->opcode;
+ 			wake_up(&copp->wait);
+-			kref_put(&copp->refcount, q6adm_free_copp);
+-			break;
+ 		}
++		kref_put(&copp->refcount, q6adm_free_copp);
++		break;
++	case ADM_CMDRSP_GET_PP_PARAMS_V5: {
++		const u8 *payload = data->payload;
++		const struct q6adm_fluence_enable_v5 *value = data->payload + sizeof(u32);
++		u32 status;
++
++		copp = q6adm_find_copp(adm, port_idx, copp_idx);
++		if (!copp)
++			return 0;
++		if (copp->topology != THINKSMART_FLUENCE_TOPOLOGY ||
++		    READ_ONCE(copp->fluence_memory_cmd) != ADM_CMD_GET_PP_PARAMS_V5)
++			goto put_fluence_copp;
++		status = data->payload_size >= sizeof(u32) ?
++			 get_unaligned_le32(payload) : ADSP_EBADPARAM;
++		if (!status) {
++			if (data->payload_size != sizeof(u32) + sizeof(*value) ||
++			    le32_to_cpu(value->module) != FLUENCE_FLUENCE_MODULE ||
++			    le32_to_cpu(value->param) != FLUENCE_FLUENCE_ENABLE ||
++			    le16_to_cpu(value->size) != sizeof(value->enabled) ||
++			    value->reserved) {
++				status = ADSP_EBADPARAM;
++			} else {
++				copp->fluence_enabled = le32_to_cpu(value->enabled);
++			}
++		}
++		copp->result.status = status;
+ 		copp->result.opcode = hdr->opcode;
+-		copp->id = open->copp_id;
+ 		wake_up(&copp->wait);
++put_fluence_copp:
+ 		kref_put(&copp->refcount, q6adm_free_copp);
++		break;
+ 	}
+-	break;
+ 	default:
+ 		dev_err(&adev->dev, "Unknown cmd:0x%x\n",
+ 		       hdr->opcode);
+@@ -289,6 +616,7 @@ static struct q6copp *q6adm_alloc_copp(struct q6adm *adm, int port_idx)
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	set_bit(idx, &adm->copp_bitmap[port_idx]);
++	c->id = INVALID_COPP_ID;
+ 	c->copp_idx = idx;
+ 	c->afe_port = port_idx;
+ 	c->adm = adm;
+@@ -313,7 +641,8 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
+ 	list_for_each_entry(c, &adm->copps_list, node) {
+ 		if ((port_id == c->afe_port) && (topology == c->topology) &&
+ 		    (mode == c->mode) && (rate == c->rate) &&
+-		    (bit_width == c->bit_width) && (app_type == c->app_type)) {
++		    (bit_width == c->bit_width) && (app_type == c->app_type) &&
++		    (topology != THINKSMART_FLUENCE_TOPOLOGY || channel_mode == c->channels)) {
+ 			ret = c;
+ 			kref_get(&c->refcount);
+ 		}
+@@ -359,7 +688,13 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
+ 	if (ret)
+ 		return ret;
+ 
+-	return q6adm_apr_send_copp_pkt(adm, copp, pkt, ADM_CMDRSP_DEVICE_OPEN_V5);
++	if (topology == THINKSMART_FLUENCE_TOPOLOGY)
++		open->endpoint_id_2 = FLUENCE_SPEAKER_PORT;
++
++	ret = q6adm_apr_send_copp_pkt(adm, copp, pkt, ADM_CMDRSP_DEVICE_OPEN_V5);
++	if (topology == THINKSMART_FLUENCE_TOPOLOGY && ret > 0 && copp->id == INVALID_COPP_ID)
++		ret = -EPROTO;
++	return ret;
+ }
+ 
+ /**
+@@ -392,6 +727,12 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
+ 		return ERR_PTR(-EINVAL);
+ 	}
+ 
++	if (topology == THINKSMART_FLUENCE_TOPOLOGY &&
++	    (!of_machine_is_compatible("lenovo,cd-18781y") ||
++	     path != ADM_PATH_LIVE_REC || q6afe_get_port_id(port_id) != FLUENCE_MIC_PORT ||
++	     rate != 48000 || channel_mode != 2 || bit_width != 16))
++		return ERR_PTR(-EOPNOTSUPP);
++
+ 	copp = q6adm_find_matching_copp(adm, port_id, topology, perf_mode,
+ 				      rate, channel_mode, bit_width, app_type);
+ 	if (copp) {
+@@ -406,9 +747,6 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
+ 		return ERR_CAST(copp);
+ 	}
+ 
+-	list_add_tail(&copp->node, &adm->copps_list);
+-	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
+-
+ 	kref_init(&copp->refcount);
+ 	copp->topology = topology;
+ 	copp->mode = perf_mode;
+@@ -416,6 +754,8 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
+ 	copp->channels = channel_mode;
+ 	copp->bit_width = bit_width;
+ 	copp->app_type = app_type;
++	list_add_tail(&copp->node, &adm->copps_list);
++	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
+ 
+ 	ret = q6adm_device_open(adm, copp, port_id, path, topology,
+ 				channel_mode, bit_width, rate);
+@@ -444,6 +784,26 @@ int q6adm_get_copp_id(struct q6copp *copp)
+ }
+ EXPORT_SYMBOL_GPL(q6adm_get_copp_id);
+ 
++static int q6adm_verify_fluence(struct q6adm *adm, struct q6copp *copp)
++{
++	int ret;
++
++	if (!copp->fluence_calibrated) {
++		ret = q6adm_fluence_calibrate(adm, copp);
++		if (ret < 0)
++			return ret;
++	}
++	ret = q6adm_get_fluence_enable(adm, copp);
++	if (ret < 0)
++		return ret;
++	if (copp->fluence_enabled != 1)
++		return -EPROTO;
++
++	copp->fluence_calibrated = true;
++	dev_info_ratelimited(adm->dev, "ThinkSmart Fluence enabled on COPP %d\n", copp->id);
++	return 0;
++}
++
+ /**
+  * q6adm_matrix_map() - Map asm streams and afe ports using payload
+  *
+@@ -545,6 +905,15 @@ int q6adm_matrix_map(struct device *dev, int path,
+ 
+ fail_cmd:
+ 	mutex_unlock(&adm->lock);
++
++	if (path == ADM_PATH_LIVE_REC && payload_map.num_copps == 1) {
++		copp = q6adm_find_copp(adm, payload_map.port_id[0], payload_map.copp_idx[0]);
++		if (copp) {
++			if (copp->topology == THINKSMART_FLUENCE_TOPOLOGY && ret > 0)
++				ret = q6adm_verify_fluence(adm, copp);
++			kref_put(&copp->refcount, q6adm_free_copp);
++		}
++	}
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(q6adm_matrix_map);
+@@ -579,6 +948,7 @@ static int q6adm_probe(struct apr_device *adev)
+ 	adm->dev = dev;
+ 	q6core_get_svc_api_info(adev->svc_id, &adm->ainfo);
+ 	mutex_init(&adm->lock);
++	mutex_init(&adm->fluence_calibration_lock);
+ 	init_waitqueue_head(&adm->matrix_map_wait);
+ 
+ 	INIT_LIST_HEAD(&adm->copps_list);
+diff --git a/sound/soc/qcom/qdsp6/q6adm.h b/sound/soc/qcom/qdsp6/q6adm.h
+index 4f56999..f839c17 100644
+--- a/sound/soc/qcom/qdsp6/q6adm.h
++++ b/sound/soc/qcom/qdsp6/q6adm.h
+@@ -6,6 +6,7 @@
+ #define ADM_PATH_LIVE_REC	0x2
+ #define MAX_COPPS_PER_PORT	8
+ #define NULL_COPP_TOPOLOGY	0x00010312
++#define THINKSMART_FLUENCE_TOPOLOGY	0x00010f74
+ 
+ /* multiple copp per stream. */
+ struct route_payload {
+diff --git a/sound/soc/qcom/qdsp6/q6routing.c b/sound/soc/qcom/qdsp6/q6routing.c
+index d076c99..d48f848 100644
+--- a/sound/soc/qcom/qdsp6/q6routing.c
++++ b/sound/soc/qcom/qdsp6/q6routing.c
+@@ -372,6 +372,7 @@ struct msm_routing_data {
+ 	struct session_data port_data[AFE_MAX_PORTS];
+ 	struct device *dev;
+ 	struct mutex lock;
++	bool thinksmart_fluence;
+ };
+ 
+ static struct msm_routing_data *routing_data;
+@@ -389,9 +390,10 @@ static struct msm_routing_data *routing_data;
+ int q6routing_stream_open(int fedai_id, int perf_mode,
+ 			   int stream_id, int stream_type)
+ {
+-	int j, topology, num_copps = 0;
++	int j, topology = NULL_COPP_TOPOLOGY, num_copps, ret;
+ 	struct route_payload payload;
+ 	struct q6copp *copp;
++	bool fell_back = false;
+ 	int copp_idx;
+ 	struct session_data *session, *pdata;
+ 
+@@ -417,37 +419,62 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
+ 	session->channels = pdata->channels;
+ 	session->bits_per_sample = pdata->bits_per_sample;
+ 
+-	payload.num_copps = 0; /* only RX needs to use payload */
+-	topology = NULL_COPP_TOPOLOGY;
++	if (routing_data->thinksmart_fluence && !session->copp_map &&
++	    fedai_id == MSM_FRONTEND_DAI_MULTIMEDIA2 &&
++	    stream_type == SNDRV_PCM_STREAM_CAPTURE &&
++	    session->port_id == TERTIARY_MI2S_TX)
++		topology = THINKSMART_FLUENCE_TOPOLOGY;
++
++open_copp:
+ 	copp = q6adm_open(routing_data->dev, session->port_id,
+ 			      session->path_type, session->sample_rate,
+ 			      session->channels, topology, perf_mode,
+ 			      session->bits_per_sample, 0, 0);
+ 
+ 	if (IS_ERR_OR_NULL(copp)) {
+-		mutex_unlock(&routing_data->lock);
+-		return -EINVAL;
++		ret = -EINVAL;
++		if (topology == THINKSMART_FLUENCE_TOPOLOGY)
++			goto fallback;
++		goto unlock;
+ 	}
+ 
+ 	copp_idx = q6adm_get_copp_id(copp);
+ 	set_bit(copp_idx, &session->copp_map);
+ 	session->copps[copp_idx] = copp;
+ 
++	num_copps = 0;
+ 	for_each_set_bit(j, &session->copp_map, MAX_COPPS_PER_PORT) {
+ 		payload.port_id[num_copps] = session->port_id;
+ 		payload.copp_idx[num_copps] = j;
+ 		num_copps++;
+ 	}
+ 
+-	if (num_copps) {
+-		payload.num_copps = num_copps;
+-		payload.session_id = stream_id;
+-		q6adm_matrix_map(routing_data->dev, session->path_type,
+-				 payload, perf_mode);
++	payload.num_copps = num_copps;
++	payload.session_id = stream_id;
++	ret = q6adm_matrix_map(routing_data->dev, session->path_type, payload, perf_mode);
++	/* Leave generic routes alone, but verify that the fallback actually mapped. */
++	if (ret < 0 && (topology == THINKSMART_FLUENCE_TOPOLOGY || fell_back)) {
++		clear_bit(copp_idx, &session->copp_map);
++		session->copps[copp_idx] = NULL;
++		q6adm_close(routing_data->dev, copp);
++		if (!fell_back)
++			goto fallback;
++		goto unlock;
+ 	}
+-	mutex_unlock(&routing_data->lock);
++	ret = 0;
++	goto unlock;
+ 
+-	return 0;
++fallback:
++	dev_warn_ratelimited(routing_data->dev, "Fluence setup failed (%d); using raw microphone\n", ret);
++	topology = NULL_COPP_TOPOLOGY;
++	fell_back = true;
++	goto open_copp;
++
++unlock:
++	if (ret < 0 && fell_back)
++		session->fedai_id = -1;
++	mutex_unlock(&routing_data->lock);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(q6routing_stream_open);
+ 
+@@ -1167,6 +1194,37 @@ static int routing_hw_params(struct snd_soc_component *component,
+ 	return 0;
+ }
+ 
++static int thinksmart_fluence_get(struct snd_kcontrol *control,
++				 struct snd_ctl_elem_value *value)
++{
++	struct snd_soc_component *c = snd_kcontrol_chip(control);
++	struct msm_routing_data *data = dev_get_drvdata(c->dev);
++
++	guard(mutex)(&data->lock);
++	value->value.integer.value[0] = data->thinksmart_fluence;
++	return 0;
++}
++
++static int thinksmart_fluence_put(struct snd_kcontrol *control,
++				 struct snd_ctl_elem_value *value)
++{
++	struct snd_soc_component *c = snd_kcontrol_chip(control);
++	struct msm_routing_data *data = dev_get_drvdata(c->dev);
++	long enabled = value->value.integer.value[0];
++	bool changed;
++
++	if (enabled < 0 || enabled > 1)
++		return -EINVAL;
++	guard(mutex)(&data->lock);
++	changed = data->thinksmart_fluence != enabled;
++	data->thinksmart_fluence = enabled;
++	return changed;
++}
++
++static const struct snd_kcontrol_new thinksmart_fluence_control =
++	SOC_SINGLE_BOOL_EXT("ThinkSmart Fluence Capture Switch", 0,
++			    thinksmart_fluence_get, thinksmart_fluence_put);
++
+ static int msm_routing_probe(struct snd_soc_component *c)
+ {
+ 	int i;
+@@ -1176,6 +1234,9 @@ static int msm_routing_probe(struct snd_soc_component *c)
+ 		routing_data->sessions[i].fedai_id = -1;
+ 	}
+ 
++	if (of_machine_is_compatible("lenovo,cd-18781y"))
++		return snd_soc_add_component_controls(c, &thinksmart_fluence_control, 1);
++
+ 	return 0;
+ }
+ 

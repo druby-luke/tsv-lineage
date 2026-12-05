@@ -1,0 +1,741 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Mon, 30 Nov 2026 22:12:51 -0800
+Subject: [PATCH] audio: add opt-in WebRTC speaker echo cancellation
+
+The HIDL record thread leaves processing of capture samples to the HAL.
+Use an independent WebRTC instance for one 48 kHz mono voice-communication
+track and pair it with the PCM actually written to the built-in speaker.
+Keep playback history bounded and avoid waiting for a reference on capture.
+Leave all processing out of the default HAL build.
+
+Origin: Local ThinkSmart View port
+Source: https://github.com/LineageOS/android_external_tinyhal
+License: Apache-2.0 (modified upstream sources and new files)
+Base-commit: e2e5a2ecdeb20b99d5f5ad4a3472c96c45faeaa5
+Apply in filename order within this project.
+
+---
+diff --git a/audio/Android.bp b/audio/Android.bp
+index ac85949..b1db1b3 100644
+--- a/audio/Android.bp
++++ b/audio/Android.bp
+@@ -17,6 +17,12 @@
+  * limitations under the License.
+  */
+ 
++tinyhal_voice_aec_libs = [
++    "absl_strings_string_view",
++    "absl_types_optional",
++    "webrtc_audio_processing",
++]
++
+ cc_library_shared {
+     name: "audio.primary.tinyhal",
+     relative_install_path: "hw",
+@@ -66,6 +72,9 @@ cc_library_shared {
+     }) + select(soong_config_variable("tinyhal", "in_rate_default"), {
+         any @ flag_val: ["-DIN_RATE_DEFAULT=" + flag_val],
+         default: ["-DIN_RATE_DEFAULT=44100"],
++    }) + select(soong_config_variable("tinyhal", "voice_aec"), {
++        true: ["-DTINYHAL_VOICE_AEC"],
++        default: [],
+     }),
+     shared_libs: [
+         "libaudiohalcm",
+@@ -89,6 +98,28 @@ cc_library_shared {
+     ],
+     static_libs: [
+         "libmedia_helper",
++    ] + select(soong_config_variable("tinyhal", "voice_aec"), {
++        true: tinyhal_voice_aec_libs,
++        default: [],
++    }),
++    srcs: ["audio_hw.c"] + select(soong_config_variable("tinyhal", "voice_aec"), {
++        true: ["voice_aec.cpp"],
++        default: [],
++    }),
++}
++
++cc_test_host {
++    name: "tinyhal_voice_aec_test",
++    srcs: [
++        "tests/voice_aec_test.cpp",
++        "voice_aec.cpp",
+     ],
+-    srcs: ["audio_hw.c"],
++    local_include_dirs: ["."],
++    shared_libs: ["liblog"],
++    static_libs: tinyhal_voice_aec_libs,
++    target: {
++        darwin: {
++            enabled: false,
++        },
++    },
+ }
+diff --git a/audio/audio_hw.c b/audio/audio_hw.c
+index 35e0edb..911606a 100644
+--- a/audio/audio_hw.c
++++ b/audio/audio_hw.c
+@@ -53,6 +53,11 @@
+ 
+ #include <tinyhal/audio_config.h>
+ 
++#ifdef TINYHAL_VOICE_AEC
++#include <stdatomic.h>
++#include "voice_aec.h"
++#endif
++
+ #include <math.h>
+ 
+ #ifdef ENABLE_STHAL_STREAMS
+@@ -99,7 +104,12 @@ struct audio_device {
+     struct audio_hw_device hw_device;
+ 
+     pthread_mutex_t lock;
++#ifdef TINYHAL_VOICE_AEC
++    atomic_bool mic_mute;
++    struct voice_aec_reference *voice_reference;
++#else
+     bool mic_mute;
++#endif
+     struct config_mgr *cm;
+ 
+     const struct hw_stream *global_stream;
+@@ -229,6 +239,10 @@ struct stream_in_pcm {
+     uint32_t period_size;       /* ... of PCM input */
+ 
+     struct in_resampler resampler;
++#ifdef TINYHAL_VOICE_AEC
++    bool aec_voice_track;
++    struct voice_aec *voice_aec;
++#endif
+ };
+ 
+ static uint32_t out_get_sample_rate(const struct audio_stream *stream);
+@@ -681,6 +695,11 @@ static void do_out_pcm_standby(struct stream_out_pcm *out)
+     ALOGV("+do_out_standby(%p)", out);
+ 
+     if (!out->common.standby) {
++#ifdef TINYHAL_VOICE_AEC
++        if (get_current_routes(out->common.hw) == AUDIO_DEVICE_OUT_SPEAKER) {
++            voice_aec_reference_reset(out->common.dev->voice_reference);
++        }
++#endif
+         pcm_close(out->pcm);
+         out->pcm = NULL;
+         out->common.standby = true;
+@@ -785,14 +804,16 @@ static void timestamp_adjust(struct timespec* ts, ssize_t frames, uint32_t sampl
+     }
+ }
+ 
+-/* Helper function to get PCM hardware timestamp.
+- * Only the field 'timestamp' of argument 'ts' is updated. */
++/* Also return the exact end time of app PCM, when requested by voice AEC. */
+ static int get_pcm_timestamp(struct pcm* pcm, uint32_t sample_rate,
+-                             struct timespec *timestamp, bool is_output) {
++                             struct timespec *timestamp, bool is_output, int64_t *app_end_ns) {
+     int ret = 0;
+     unsigned int available;
+     ssize_t frames;
+ 
++    if (app_end_ns != NULL) {
++        *app_end_ns = 0;
++    }
+     if (pcm_get_htimestamp(pcm, &available, timestamp) < 0) {
+         ALOGE("Error getting PCM timestamp!");
+         timestamp->tv_sec = 0;
+@@ -800,6 +821,13 @@ static int get_pcm_timestamp(struct pcm* pcm, uint32_t sample_rate,
+         return -EINVAL;
+     }
+ 
++    if (app_end_ns != NULL && available <= pcm_get_buffer_size(pcm) &&
++        (timestamp->tv_sec != 0 || timestamp->tv_nsec != 0)) {
++        int64_t queued = is_output ? pcm_get_buffer_size(pcm) - available : -(int64_t)available;
++        *app_end_ns = (int64_t)timestamp->tv_sec * 1000000000 + timestamp->tv_nsec +
++                queued * 1000000000 / sample_rate;
++    }
++
+     if (is_output) {
+         frames = pcm_get_buffer_size(pcm) - available;
+     } else {
+@@ -818,6 +846,7 @@ static ssize_t out_pcm_write(struct audio_stream_out *stream, const void *buffer
+ 
+     int ret = 0;
+     struct stream_out_pcm *out = (struct stream_out_pcm *)stream;
++    int64_t *aec_time = NULL;
+ 
+     /*
+      * Check that we are routed to something. Android can send routing
+@@ -841,9 +870,27 @@ static ssize_t out_pcm_write(struct audio_stream_out *stream, const void *buffer
+ 
+     ret = pcm_write(out->pcm, buffer, bytes);
+     ALOGV_IF(ret < 0, "out_pcm_write: pcm_write failed: %d", ret);
++#ifdef TINYHAL_VOICE_AEC
++    int64_t end_ns = 0;
++    struct voice_aec_reference *reference = out->common.dev->voice_reference;
++    if (reference != NULL && get_current_routes(out->common.hw) == AUDIO_DEVICE_OUT_SPEAKER) {
++        if (ret >= 0 && out->common.format == AUDIO_FORMAT_PCM_16_BIT &&
++            out->hw_channel_count == 2 && out->hw_sample_rate == VOICE_AEC_RATE) {
++            aec_time = &end_ns;
++        } else {
++            voice_aec_reference_reset(reference);
++        }
++    }
++#endif
+     if (ret >= 0) {
+         out->frames_written += pcm_bytes_to_frames(out->pcm, bytes);
+-        get_pcm_timestamp(out->pcm, out->common.sample_rate, &out->timestamp, true /*is_output*/);
++        get_pcm_timestamp(out->pcm, out->common.sample_rate, &out->timestamp, true, aec_time);
++#ifdef TINYHAL_VOICE_AEC
++        if (aec_time != NULL) {
++            voice_aec_reference_write(reference, buffer, pcm_bytes_to_frames(out->pcm, bytes),
++                                      end_ns);
++        }
++#endif
+     }
+ 
+ exit:
+@@ -887,11 +934,32 @@ static void do_close_out_pcm(struct audio_stream_out *stream)
+     do_close_out_common(stream);
+ }
+ 
++#ifdef TINYHAL_VOICE_AEC
++static int out_pcm_set_parameters(struct audio_stream *stream, const char *kvpairs)
++{
++    struct stream_out_pcm *out = (struct stream_out_pcm *)stream;
++
++    pthread_mutex_lock(&out->common.lock);
++    uint32_t before = get_current_routes(out->common.hw);
++    int ret = out_set_parameters(stream, kvpairs);
++    uint32_t after = get_current_routes(out->common.hw);
++    if (before != after && (before == AUDIO_DEVICE_OUT_SPEAKER || after == AUDIO_DEVICE_OUT_SPEAKER)) {
++        voice_aec_reference_reset(out->common.dev->voice_reference);
++    }
++    pthread_mutex_unlock(&out->common.lock);
++
++    return ret;
++}
++#endif
++
+ static int do_init_out_pcm(struct stream_out_pcm *out,
+                            const struct audio_config *config)
+ {
+     out->common.close = do_close_out_pcm;
+     out->common.stream.common.standby = out_pcm_standby;
++#ifdef TINYHAL_VOICE_AEC
++    out->common.stream.common.set_parameters = out_pcm_set_parameters;
++#endif
+     out->common.stream.write = out_pcm_write;
+     out->common.stream.get_render_position = out_pcm_get_render_position;
+     out->common.stream.get_presentation_position = out_pcm_get_presentation_position;
+@@ -1753,6 +1821,9 @@ static void do_in_pcm_standby(struct stream_in_pcm *in)
+ {
+     ALOGV("+do_in_pcm_standby");
+ 
++#ifdef TINYHAL_VOICE_AEC
++    voice_aec_reset(&in->voice_aec);
++#endif
+     if (!in->common.standby) {
+         pcm_close(in->pcm);
+         in->pcm = NULL;
+@@ -1945,6 +2016,10 @@ static ssize_t do_in_pcm_read(struct audio_stream_in *stream, void *buffer,
+     int ret = 0;
+     struct stream_in_pcm *in = (struct stream_in_pcm *)stream;
+     size_t frames_rq = bytes / in->common.frame_size;
++    int64_t *aec_time = NULL;
++#ifdef TINYHAL_VOICE_AEC
++    int64_t end_ns = 0;
++#endif
+ 
+     ALOGV("+do_in_pcm_read %zu", bytes);
+ 
+@@ -1962,8 +2037,24 @@ static ssize_t do_in_pcm_read(struct audio_stream_in *stream, void *buffer,
+     }
+ 
+     if (ret >= 0) {
++#ifdef TINYHAL_VOICE_AEC
++        struct audio_device *adev = in->common.dev;
++        if (adev->voice_reference != NULL && in->aec_voice_track && !adev->mic_mute &&
++            in->common.format == AUDIO_FORMAT_PCM_16_BIT &&
++            in->common.channel_mask == AUDIO_CHANNEL_IN_MONO &&
++            in->common.sample_rate == VOICE_AEC_RATE && in->hw_sample_rate == VOICE_AEC_RATE &&
++            in->hw_channel_count == 1 &&
++            get_current_routes(in->common.hw) == AUDIO_DEVICE_IN_BUILTIN_MIC) {
++            aec_time = &end_ns;
++        }
++#endif
+         in->common.frames_read += frames_rq;
+-        get_pcm_timestamp(in->pcm, in->common.sample_rate, &in->common.timestamp, false /*is_output*/);
++        get_pcm_timestamp(in->pcm, in->common.sample_rate, &in->common.timestamp, false, aec_time);
++#ifdef TINYHAL_VOICE_AEC
++        if (aec_time != NULL) {
++            voice_aec_process(adev->voice_reference, &in->voice_aec, buffer, frames_rq, end_ns);
++        }
++#endif
+     }
+ 
+     /* Assume any non-negative return is a successful read */
+@@ -1972,6 +2063,11 @@ static ssize_t do_in_pcm_read(struct audio_stream_in *stream, void *buffer,
+     }
+ 
+ exit:
++#ifdef TINYHAL_VOICE_AEC
++    if (aec_time == NULL) {
++        voice_aec_reset(&in->voice_aec);
++    }
++#endif
+     pthread_mutex_unlock(&in->common.lock);
+ 
+     ALOGV("-do_in_pcm_read (%d)", ret);
+@@ -2068,12 +2164,22 @@ static int in_pcm_set_parameters(struct audio_stream *stream, const char *kvpair
+             goto out;
+         }
+ 
++#ifdef TINYHAL_VOICE_AEC
++        if (input_was_changed) {
++            voice_aec_reset(&in->voice_aec);
++        }
++#endif
+         /* We must apply any existing routing to the new stream */
+         new_routing = devices;
+         routing_changed = true;
+     }
+ 
+     if (routing_changed) {
++#ifdef TINYHAL_VOICE_AEC
++        if (in->common.devices != new_routing) {
++            voice_aec_reset(&in->voice_aec);
++        }
++#endif
+         in->common.devices = new_routing;
+ 
+         if (in->common.hw) {
+@@ -2104,6 +2210,20 @@ static void do_close_in_pcm(struct audio_stream *stream)
+     do_close_in_common(stream);
+ }
+ 
++#ifdef TINYHAL_VOICE_AEC
++static void in_pcm_update_sink_metadata(struct audio_stream_in *stream, const sink_metadata_t *metadata)
++{
++    struct stream_in_pcm *in = (struct stream_in_pcm *)stream;
++
++    pthread_mutex_lock(&in->common.lock);
++    /* A HAL buffer can serve multiple clients; never alter a shared capture. */
++    in->aec_voice_track = metadata->track_count == 1 &&
++            metadata->tracks[0].source == AUDIO_SOURCE_VOICE_COMMUNICATION;
++    voice_aec_reset(&in->voice_aec);
++    pthread_mutex_unlock(&in->common.lock);
++}
++#endif
++
+ static int do_init_in_pcm(struct stream_in_pcm *in,
+                           struct audio_config *config)
+ {
+@@ -2111,6 +2231,9 @@ static int do_init_in_pcm(struct stream_in_pcm *in,
+     in->common.stream.common.standby = in_pcm_standby;
+     in->common.stream.common.set_parameters = in_pcm_set_parameters;
+     in->common.stream.read = in_pcm_read;
++#ifdef TINYHAL_VOICE_AEC
++    in->common.stream.update_sink_metadata = in_pcm_update_sink_metadata;
++#endif
+ 
+     /*
+      * Although AudioFlinger has not yet told us the input_source for
+@@ -2417,6 +2540,9 @@ static int adev_close(hw_device_t *device)
+     struct audio_device *adev = (struct audio_device *)device;
+ 
+     free_audio_config(adev->cm);
++#ifdef TINYHAL_VOICE_AEC
++    voice_aec_reference_destroy(adev->voice_reference);
++#endif
+ 
+     free(device);
+     return 0;
+@@ -2481,6 +2607,11 @@ static int adev_open(const hw_module_t *module, const char *name,
+     }
+ #endif
+ 
++#ifdef TINYHAL_VOICE_AEC
++    atomic_init(&adev->mic_mute, false);
++    adev->voice_reference = voice_aec_reference_create();
++#endif
++
+     return 0;
+ 
+ fail:
+diff --git a/audio/tests/voice_aec_test.cpp b/audio/tests/voice_aec_test.cpp
+new file mode 100644
+index 0000000..2b3f5fb
+--- /dev/null
++++ b/audio/tests/voice_aec_test.cpp
+@@ -0,0 +1,121 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include "voice_aec_reference.h"
++
++#include <gtest/gtest.h>
++
++#include <array>
++#include <cmath>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace {
++
++using voice_aec_detail::frame_time;
++constexpr int64_t kStart = 1000000000;
++constexpr int64_t kBlock = frame_time(VOICE_AEC_FRAMES);
++using Block = std::array<int16_t, VOICE_AEC_FRAMES>;
++using StereoBlock = std::array<int16_t, 2 * VOICE_AEC_FRAMES>;
++
++StereoBlock stereo_block(int16_t left, int16_t right) {
++    StereoBlock stereo;
++    for (size_t i = 0; i < VOICE_AEC_FRAMES; ++i) {
++        stereo[2 * i] = left;
++        stereo[2 * i + 1] = right;
++    }
++    return stereo;
++}
++
++TEST(VoiceAecReference, LooksUpTheCaptureWindowRatherThanConsumingTheLatestWrite) {
++    voice_aec_detail::PlaybackHistory history;
++    const auto first = stereo_block(-800, 400);
++    const auto second = stereo_block(500, 300);
++    Block render;
++    uint64_t generation;
++
++    ASSERT_FALSE(history.read(render.data(), kStart + kBlock, generation));
++    history.write(first.data(), VOICE_AEC_FRAMES, kStart + kBlock);
++    history.write(second.data(), VOICE_AEC_FRAMES, kStart + 2 * kBlock);
++
++    ASSERT_TRUE(history.read(render.data(), kStart + kBlock + kBlock / 2, generation));
++    for (size_t i = 0; i < render.size(); ++i) {
++        EXPECT_EQ(render[i], i < render.size() / 2 ? -200 : 400);
++    }
++
++    ASSERT_TRUE(history.read(render.data(), kStart + 2 * kBlock + kBlock / 2, generation));
++    for (size_t i = 0; i < render.size(); ++i) {
++        EXPECT_EQ(render[i], i < render.size() / 2 ? 400 : 0);
++    }
++    EXPECT_FALSE(history.read(render.data(), kStart + 100 * kBlock, generation));
++}
++
++TEST(VoiceAecReference, DropsOldBlocksOnWrapAndDiscontinuity) {
++    voice_aec_detail::PlaybackHistory history;
++    const auto stereo = stereo_block(100, 300);
++    const auto restarted = stereo_block(200, 400);
++    Block render;
++    uint64_t before;
++    uint64_t after;
++
++    for (int i = 1; i <= 30; ++i) {
++        history.write(stereo.data(), VOICE_AEC_FRAMES, kStart + i * kBlock);
++    }
++    EXPECT_FALSE(history.read(render.data(), kStart + kBlock, before));
++    ASSERT_TRUE(history.read(render.data(), kStart + 30 * kBlock, before));
++    EXPECT_EQ(render.front(), 200);
++
++    history.write(restarted.data(), VOICE_AEC_FRAMES, kStart + 40 * kBlock);
++    EXPECT_FALSE(history.read(render.data(), kStart + 30 * kBlock, after));
++    ASSERT_TRUE(history.read(render.data(), kStart + 40 * kBlock, after));
++    EXPECT_NE(after, before);
++    EXPECT_EQ(render.front(), 300);
++
++    history.reset();
++    EXPECT_FALSE(history.read(render.data(), kStart + 40 * kBlock, after));
++}
++
++TEST(VoiceAec, LeavesUnpairedCaptureAloneAndAttenuatesSyntheticEcho) {
++    std::unique_ptr<voice_aec_reference, decltype(&voice_aec_reference_destroy)> reference(
++            voice_aec_reference_create(), voice_aec_reference_destroy);
++    ASSERT_NE(reference, nullptr);
++    voice_aec* state = nullptr;
++    StereoBlock render;
++    Block capture;
++    capture.fill(1024);
++    voice_aec_process(reference.get(), &state, capture.data(), capture.size(), kStart + kBlock);
++    EXPECT_EQ(state, nullptr);
++    EXPECT_EQ(capture.front(), 1024);
++
++    constexpr size_t kDelay = 288;  // 6 ms acoustic delay in the synthetic signal.
++    constexpr size_t kBlocks = 400;
++    std::vector<int16_t> signal(kBlocks * VOICE_AEC_FRAMES);
++    uint32_t random = 1;
++    for (auto& sample : signal) {
++        random = random * 1664525u + 1013904223u;
++        sample = static_cast<int>(random >> 20) - 2048;
++    }
++
++    double before = 0;
++    double after = 0;
++    for (size_t block = 0; block < kBlocks; ++block) {
++        for (size_t i = 0; i < capture.size(); ++i) {
++            const size_t j = block * VOICE_AEC_FRAMES + i;
++            render[2 * i] = render[2 * i + 1] = signal[j];
++            capture[i] = j < kDelay ? 0 : signal[j - kDelay] / 2;
++            if (block >= kBlocks / 2) before += capture[i] * capture[i];
++        }
++        const int64_t end = kStart + (block + 1) * kBlock;
++        voice_aec_reference_write(reference.get(), render.data(), capture.size(), end);
++        voice_aec_process(reference.get(), &state, capture.data(), capture.size(), end);
++        if (block >= kBlocks / 2) {
++            for (const int16_t sample : capture) after += sample * sample;
++        }
++    }
++    voice_aec_reset(&state);
++
++    const double attenuation_db = 10 * std::log10(before / after);
++    RecordProperty("synthetic_echo_attenuation_db", std::to_string(attenuation_db));
++    EXPECT_GE(attenuation_db, 10.0);
++}
++
++}  // namespace
+diff --git a/audio/voice_aec.cpp b/audio/voice_aec.cpp
+new file mode 100644
+index 0000000..dad8c86
+--- /dev/null
++++ b/audio/voice_aec.cpp
+@@ -0,0 +1,120 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#define LOG_TAG "TinyHAL-VoiceAEC"
++
++#include "voice_aec_reference.h"
++
++#include <audio_processing.h>
++#include <log/log.h>
++
++#include <cstring>
++#include <mutex>
++#include <new>
++
++using voice_aec_detail::frame_time;
++using voice_aec_detail::kDiscontinuityNs;
++
++struct voice_aec_reference {
++    std::mutex lock;
++    voice_aec_detail::PlaybackHistory history;
++};
++
++// The capture stream owns this instance. AudioFlinger never commands or processes it.
++struct voice_aec {
++    rtc::scoped_refptr<webrtc::AudioProcessing> apm;
++    int64_t capture_end_ns = 0;
++    uint64_t generation = 0;
++    bool failed = false;
++};
++
++voice_aec_reference* voice_aec_reference_create() {
++    auto* reference = new (std::nothrow) voice_aec_reference;
++    ALOGE_IF(!reference, "Cannot allocate speaker history");
++    return reference;
++}
++
++void voice_aec_reference_destroy(voice_aec_reference* reference) {
++    delete reference;
++}
++
++void voice_aec_reference_reset(voice_aec_reference* reference) {
++    if (!reference) return;
++    std::lock_guard lock(reference->lock);
++    reference->history.reset();
++}
++
++void voice_aec_reference_write(voice_aec_reference* reference, const int16_t* stereo,
++                               size_t frames, int64_t end_ns) {
++    if (!reference) return;
++    std::lock_guard lock(reference->lock);
++    reference->history.write(stereo, frames, end_ns);
++}
++
++void voice_aec_reset(voice_aec** state) {
++    delete *state;
++    *state = nullptr;
++}
++
++void voice_aec_process(voice_aec_reference* reference, voice_aec** state, int16_t* mono,
++                       size_t frames, int64_t end_ns) {
++    if (!reference || frames == 0 || end_ns <= 0 || frames % VOICE_AEC_FRAMES != 0) {
++        voice_aec_reset(state);
++        return;
++    }
++    if (*state && (*state)->failed) return;
++
++    const webrtc::StreamConfig format(VOICE_AEC_RATE, 1);
++    for (size_t i = 0; i < frames; i += VOICE_AEC_FRAMES) {
++        const int64_t capture_end_ns = end_ns - frame_time(frames - i - VOICE_AEC_FRAMES);
++        int16_t render[VOICE_AEC_FRAMES];
++        uint64_t generation = 0;
++        bool have_reference;
++        {
++            std::lock_guard lock(reference->lock);
++            have_reference = reference->history.read(render, capture_end_ns, generation);
++        }
++        if (!have_reference) {
++            voice_aec_reset(state);
++            continue;
++        }
++        if (!*state) {
++            *state = new (std::nothrow) voice_aec;
++            if (!*state) {
++                ALOGE("Cannot allocate capture AEC state");
++                return;
++            }
++        }
++
++        auto& current = **state;
++        const int64_t gap = capture_end_ns - current.capture_end_ns - kDiscontinuityNs;
++        if (generation != current.generation || gap < -kDiscontinuityNs ||
++            gap > kDiscontinuityNs) {
++            current.apm = nullptr;
++        }
++        if (!current.apm) {
++            current.apm = webrtc::AudioProcessingBuilder().Create();
++            if (!current.apm) {
++                ALOGE("Cannot initialize WebRTC echo cancellation");
++                current.failed = true;
++                return;
++            }
++            auto config = current.apm->GetConfig();
++            config.echo_canceller.enabled = true;
++            current.apm->ApplyConfig(config);
++            ALOGV("Started mono voice AEC");
++        }
++        current.generation = generation;
++        current.capture_end_ns = capture_end_ns;
++
++        int16_t processed[VOICE_AEC_FRAMES];
++        int status = current.apm->ProcessReverseStream(render, format, format, render);
++        if (status == 0) status = current.apm->set_stream_delay_ms(0);  // Already aligned.
++        if (status == 0) status = current.apm->ProcessStream(mono + i, format, format, processed);
++        if (status != 0) {
++            ALOGE("WebRTC echo cancellation failed (%d); bypassing until capture resets", status);
++            current.apm = nullptr;
++            current.failed = true;
++            return;
++        }
++        std::memcpy(mono + i, processed, sizeof(processed));
++    }
++}
+diff --git a/audio/voice_aec.h b/audio/voice_aec.h
+new file mode 100644
+index 0000000..db3b17b
+--- /dev/null
++++ b/audio/voice_aec.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#ifndef TINYHAL_VOICE_AEC_H
++#define TINYHAL_VOICE_AEC_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum { VOICE_AEC_RATE = 48000, VOICE_AEC_FRAMES = VOICE_AEC_RATE / 100 };
++
++struct voice_aec_reference;
++struct voice_aec;
++
++struct voice_aec_reference *voice_aec_reference_create(void);
++void voice_aec_reference_destroy(struct voice_aec_reference *reference);
++void voice_aec_reference_reset(struct voice_aec_reference *reference);
++
++/* Buffer end times are monotonic: speaker presentation and microphone capture. */
++void voice_aec_reference_write(struct voice_aec_reference *reference,
++                               const int16_t *stereo, size_t frames, int64_t end_ns);
++void voice_aec_process(struct voice_aec_reference *reference, struct voice_aec **state,
++                       int16_t *mono, size_t frames, int64_t end_ns);
++void voice_aec_reset(struct voice_aec **state);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/audio/voice_aec_reference.h b/audio/voice_aec_reference.h
+new file mode 100644
+index 0000000..0c25f07
+--- /dev/null
++++ b/audio/voice_aec_reference.h
+@@ -0,0 +1,79 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#ifndef TINYHAL_VOICE_AEC_REFERENCE_H
++#define TINYHAL_VOICE_AEC_REFERENCE_H
++
++#include "voice_aec.h"
++
++#include <algorithm>
++#include <array>
++
++namespace voice_aec_detail {
++
++constexpr int64_t kNsPerSecond = 1000000000;
++constexpr int64_t frame_time(size_t frames) {
++    return frames * kNsPerSecond / VOICE_AEC_RATE;
++}
++
++constexpr int64_t kDiscontinuityNs = frame_time(VOICE_AEC_FRAMES);
++
++// Only the latest speaker timeline is retained, independently of capture reads.
++class PlaybackHistory {
++public:
++    void reset() {
++        if (size_ != 0) ++generation_;
++        size_ = next_ = 0;
++        end_ns_ = 0;
++    }
++
++    void write(const int16_t* stereo, size_t frames, int64_t end_ns) {
++        if (end_ns <= 0 || frames == 0) {
++            reset();
++            return;
++        }
++        const int64_t start_ns = end_ns - frame_time(frames);
++        if (size_ != 0 && (start_ns < end_ns_ - kDiscontinuityNs ||
++                           start_ns > end_ns_ + kDiscontinuityNs)) {
++            reset();
++        }
++        const size_t count = std::min(frames, samples_.size());
++        stereo += 2 * (frames - count);
++        for (size_t i = 0; i < count; ++i) {
++            samples_[next_] = (static_cast<int>(stereo[0]) + stereo[1]) / 2;
++            stereo += 2;
++            next_ = (next_ + 1) % samples_.size();
++        }
++        size_ = std::min(size_ + count, samples_.size());
++        end_ns_ = end_ns;
++    }
++
++    bool read(int16_t* mono, int64_t capture_end_ns, uint64_t& generation) const {
++        if (size_ == 0 || capture_end_ns <= 0) return false;
++        const int64_t delta_ns = end_ns_ - capture_end_ns;
++        if (delta_ns < -frame_time(kTailFrames) || delta_ns > frame_time(size_)) return false;
++
++        // Distance back from the last write, rounded to the nearest sample.
++        const int64_t half = delta_ns < 0 ? -kNsPerSecond / 2 : kNsPerSecond / 2;
++        const int64_t offset = (delta_ns * VOICE_AEC_RATE + half) / kNsPerSecond;
++        const int64_t oldest = offset + VOICE_AEC_FRAMES;
++        if (oldest > static_cast<int64_t>(size_)) return false;
++        for (int64_t i = 0; i < VOICE_AEC_FRAMES; ++i) {
++            const int64_t back = oldest - i;
++            // Feed silence briefly after playback so WebRTC can cancel the echo tail.
++            mono[i] = back > 0 ? samples_[(next_ + samples_.size() - back) % samples_.size()] : 0;
++        }
++        generation = generation_;
++        return true;
++    }
++
++private:
++    static constexpr size_t kHistoryFrames = VOICE_AEC_RATE / 4;
++    static constexpr size_t kTailFrames = 6 * VOICE_AEC_FRAMES;
++    std::array<int16_t, kHistoryFrames> samples_{};
++    size_t size_ = 0;
++    size_t next_ = 0;
++    int64_t end_ns_ = 0;
++    uint64_t generation_ = 0;
++};
++
++}  // namespace voice_aec_detail
++#endif

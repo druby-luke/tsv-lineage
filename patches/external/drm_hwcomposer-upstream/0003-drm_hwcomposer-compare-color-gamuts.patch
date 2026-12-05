@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Wolfers <aswolfers@google.com>
+Date: Thu, 22 Oct 2026 14:21:26 +0000
+Subject: [PATCH 2/3] BACKPORT: compositor: Compare color gamuts when checking
+ for colorspace mismatch
+
+When per-plane color pipelines are unavailable, CompositionPlanner
+flattens the scene to client composition if layers require different
+colorspace transformations. Previously, LayersUseDifferentColorspaces
+compared raw HwcColorspace enum values directly, treating
+HwcColorspace::kDefault (mapped from Dataspace::UNKNOWN),
+HwcColorspace::kBt601, and HwcColorspace::kBt709 (mapped from
+Dataspace::V0_SRGB) as mismatched even though all three target the
+standard sRGB/BT.709 color gamut.
+
+On platforms without per-plane color pipeline support (such as
+Cuttlefish VKMS), any layer with Dataspace::UNKNOWN (e.g. VRI-StatusBar)
+appearing alongside V0_SRGB layers (such as the hardware cursor sprite)
+caused the planner to flatten all frames to client composition with
+FlattenReason::kNoPerPlaneColorspaceSupport, preventing hardware cursor
+plane composition.
+
+Unify HwcColorspace::kBt601 with kBt709Gamut in ColorUtil::ToColorGamut,
+add ColorUtil::HasSameGamut to encapsulate gamut comparison, and
+refactor LayersUseDifferentColorspaces into
+LayersUseDifferentColorGamuts.
+
+(cherry picked from commit 9618ba58488d86f62e9cb158c0e660addc4825db)
+[backported to LineageOS lineage-24.0 30e7b37: ToColorGamut() is a
+ file-local function returning by value there, so HasSameGamut() compares
+ the representative colorspace instead of gamut addresses; the ToColorOffset
+ and ColorUtilTest context does not exist there. Test added at the end.]
+---
+ compositor/CompositionPlanner.h               | 18 ++--
+ compositor/GenericCompositionPlanner.cpp      |  2 +-
+ .../GenericLayerMapperCompositionPlanner.cpp  |  3 +-
+ ...nericLayerMapperCompositionPlannerTest.cpp | 89 ++++++++++++++++++-
+ utils/ColorUtil.cpp                           | 25 ++++--
+ utils/ColorUtil.h                             |  4 +
+ utils/ColorUtilTest.cpp                       | 15 ++++
+ 7 files changed, 138 insertions(+), 18 deletions(-)
+
+diff --git a/compositor/CompositionPlanner.h b/compositor/CompositionPlanner.h
+index 8a07451..9ced3d4 100644
+--- a/compositor/CompositionPlanner.h
++++ b/compositor/CompositionPlanner.h
+@@ -23,9 +23,12 @@
+ #include <type_traits>
+ #include <vector>
+ 
++#include "utils/ColorUtil.h"
++
+ namespace android::drm_hwcomposer {
+ 
+ enum class CompositionType;
++enum class HwcColorspace;
+ class HwcLayer;
+ class ICompositorDisplay;
+ struct DstRectInfo;
+@@ -102,14 +105,14 @@ class CompositionPlanner {
+   static ValidatedComposition GetFlattenedComposition(
+       const std::vector<const HwcLayer*>& layers, FlattenReason flatten_reason);
+ 
+-  // Returns whether any two layers in |layers| have different colorspaces.
++  // Returns whether any two layers in |layers| have different color gamuts.
+   template <typename Container>
+-  static bool LayersUseDifferentColorspaces(const Container& layers) {
++  static bool LayersUseDifferentColorGamuts(const Container& layers) {
+     if (layers.empty()) {
+       return false;
+     }
+ 
+-    auto get_colorspace = [](const auto& item) {
++    auto get_colorspace = [](const auto& item) -> HwcColorspace {
+       if constexpr (std::is_pointer_v<std::decay_t<decltype(item)>>) {
+         return item->GetLayerData().colorspace;
+       } else {
+@@ -117,11 +120,10 @@ class CompositionPlanner {
+       }
+     };
+ 
+-    const auto colorspace = get_colorspace(layers.front());
+-    return std::any_of(layers.begin() + 1, layers.end(),
+-                       [&](const auto& item) {
+-                         return get_colorspace(item) != colorspace;
+-                       });
++    const HwcColorspace first_cs = get_colorspace(layers.front());
++    return std::any_of(layers.begin() + 1, layers.end(), [&](const auto& item) {
++      return !ColorUtil::HasSameGamut(get_colorspace(item), first_cs);
++    });
+   }
+ };
+ 
+diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
+index dbbd02a..9508236 100644
+--- a/compositor/GenericCompositionPlanner.cpp
++++ b/compositor/GenericCompositionPlanner.cpp
+@@ -67,7 +67,7 @@ auto GenericCompositionPlanner::ValidateDisplay(
+             .short_circuited = false};
+   }
+ 
+-  if (CompositionPlanner::LayersUseDifferentColorspaces(layers) &&
++  if (CompositionPlanner::LayersUseDifferentColorGamuts(layers) &&
+       !display->UseColorPipeline()) {
+     return {.composition = GetFlattenedComposition(
+                 layers, FlattenReason::kNoPerPlaneColorspaceSupport),
+diff --git a/compositor/GenericLayerMapperCompositionPlanner.cpp b/compositor/GenericLayerMapperCompositionPlanner.cpp
+index 6fd9e3e..1b6ef2a 100644
+--- a/compositor/GenericLayerMapperCompositionPlanner.cpp
++++ b/compositor/GenericLayerMapperCompositionPlanner.cpp
+@@ -217,7 +217,8 @@ GenericLayerMapperCompositionPlanner::ValidateDisplay(
+             .short_circuited = false};
+   }
+ 
+-  if (CompositionPlanner::LayersUseDifferentColorspaces(layers) && !display->UseColorPipeline()) {
++  if (CompositionPlanner::LayersUseDifferentColorGamuts(layers) &&
++      !display->UseColorPipeline()) {
+     return {.composition = CreateFlattenedComposition(
+                 layers, FlattenReason::kNoPerPlaneColorspaceSupport),
+             .short_circuited = false};
+diff --git a/compositor/GenericLayerMapperCompositionPlannerTest.cpp b/compositor/GenericLayerMapperCompositionPlannerTest.cpp
+index 341a32a..d369346 100644
+--- a/compositor/GenericLayerMapperCompositionPlannerTest.cpp
++++ b/compositor/GenericLayerMapperCompositionPlannerTest.cpp
+@@ -256,9 +256,92 @@ TEST(GenericLayerMapperCompositionPlannerTest,
+   auto result = planner.ValidateDisplay(&mock_display);
+ 
+   EXPECT_EQ(result.composition.composition_types,
+-            (CompositionPlanner::CompositionTypeMap{
+-                {&layer1, CompositionType::kDevice},
+-                {&layer2, CompositionType::kDevice}}));
++            (CompositionPlanner::
++                 CompositionTypeMap{{&layer1, CompositionType::kDevice},
++                                    {&layer2, CompositionType::kDevice}}));
++  EXPECT_EQ(result.composition.flatten_reason,
++            CompositionPlanner::FlattenReason::kNone);
++}
++
++TEST(GenericLayerMapperCompositionPlannerTest,
++     SameGamutColorspacesDoNotFlattenWithoutColorPipeline) {
++  GenericLayerMapperCompositionPlanner planner;
++  MockCompositorDisplay mock_display;
++
++  HwcLayer
++      underlay_nv12 = CompositorTestUtils::CreateLayer(&mock_display,
++                                                       IRect{.left = 0,
++                                                             .top = 0,
++                                                             .right = 1920,
++                                                             .bottom = 1080},
++                                                       /*z_order=*/0,
++                                                       CompositionType::kDevice,
++                                                       /*alpha=*/kOpaque,
++                                                       DRM_FORMAT_NV12);
++  HwcLayer::LayerProperties props_nv12;
++  props_nv12.colorspace = HwcColorspace::kBt601;
++  underlay_nv12.SetLayerProperties(props_nv12);
++
++  HwcLayer layer1 = CompositorTestUtils::CreateLayer(&mock_display,
++                                                     IRect{.left = 0,
++                                                           .top = 0,
++                                                           .right = 1920,
++                                                           .bottom = 1080},
++                                                     /*z_order=*/1,
++                                                     CompositionType::kDevice,
++                                                     /*alpha=*/kOpaque);
++  HwcLayer::LayerProperties props1;
++  props1.colorspace = HwcColorspace::kDefault;
++  layer1.SetLayerProperties(props1);
++
++  HwcLayer cursor = CompositorTestUtils::CreateLayer(&mock_display,
++                                                     IRect{.left = 0,
++                                                           .top = 0,
++                                                           .right = 32,
++                                                           .bottom = 32},
++                                                     /*z_order=*/2,
++                                                     CompositionType::kCursor);
++  HwcLayer::LayerProperties props_cursor;
++  props_cursor.colorspace = HwcColorspace::kBt709;
++  cursor.SetLayerProperties(props_cursor);
++
++  EXPECT_CALL(mock_display, GetOrderLayersByZPos())
++      .WillOnce(Return(
++          std::vector<const HwcLayer*>{&underlay_nv12, &layer1, &cursor}));
++
++  EXPECT_CALL(mock_display, GetLastPresentedComposition())
++      .WillRepeatedly(ReturnRefOfCopy(PresentedCompositionCache()));
++
++  EXPECT_CALL(mock_display, CtmByGpu()).WillRepeatedly(Return(false));
++  EXPECT_CALL(mock_display, GetFlatCon()).WillRepeatedly(Return(nullptr));
++  EXPECT_CALL(mock_display, ForcedScalingWithGpu())
++      .WillRepeatedly(Return(false));
++  EXPECT_CALL(mock_display, UseColorPipeline()).WillRepeatedly(Return(false));
++
++  FakeDrmDevice device;
++  std::shared_ptr<FakeDrmPlane>
++      cursor_plane = std::make_shared<FakeDrmPlane>(device,
++                                                    DRM_PLANE_TYPE_CURSOR,
++                                                    /*is_valid=*/true);
++
++  EXPECT_CALL(mock_display, GetNumAvailablePlanes()).WillRepeatedly(Return(4));
++  EXPECT_CALL(mock_display, GetCursorPlane())
++      .WillRepeatedly(Return(cursor_plane->BindPipeline(nullptr)));
++  EXPECT_CALL(mock_display, GetColorTransformMatrix())
++      .WillRepeatedly(Return(kIdentityCtm));
++  EXPECT_CALL(mock_display, CursorPlaneNeedsColorPipeline(_))
++      .WillOnce(Return(false));
++  EXPECT_CALL(mock_display, TestComposition(_))
++      .WillRepeatedly(Return(CommitStatus::Success()));
++
++  auto result = planner.ValidateDisplay(&mock_display);
++
++  EXPECT_EQ(result.composition.composition_types,
++            (CompositionPlanner::
++                 CompositionTypeMap{{&underlay_nv12, CompositionType::kDevice},
++                                    {&layer1, CompositionType::kDevice},
++                                    {&cursor, CompositionType::kCursor}}));
++  EXPECT_TRUE(result.composition.cursor_plane_validated);
+   EXPECT_EQ(result.composition.flatten_reason,
+             CompositionPlanner::FlattenReason::kNone);
+ }
+diff --git a/utils/ColorUtil.cpp b/utils/ColorUtil.cpp
+index 1402364..3fc3d50 100644
+--- a/utils/ColorUtil.cpp
++++ b/utils/ColorUtil.cpp
+@@ -91,6 +91,7 @@ std::shared_ptr<drm_color_ctm> ToColorTransform3x3(
+ 
+ ColorGamut ToColorGamut(HwcColorspace colorspace) {
+   switch (colorspace) {
++    case HwcColorspace::kBt601:
+     case HwcColorspace::kBt709:
+     case HwcColorspace::kDefault:
+       return ColorGamut::BT709();
+@@ -98,11 +99,21 @@ ColorGamut ToColorGamut(HwcColorspace colorspace) {
+       return ColorGamut::BT2020();
+     case HwcColorspace::kDciP3:
+       return ColorGamut::DCIP3();
+-    case HwcColorspace::kBt601:
+-      return ColorGamut::sRGB();
+     default:
+-      ALOGW("Unknown colorspace %d, falling back to sRGB", colorspace);
+-      return ColorGamut::sRGB();
++      ALOGW("Unknown colorspace %d, falling back to BT.709", colorspace);
++      return ColorGamut::BT709();
++  }
++}
++
++// ToColorGamut() returns by value here, so gamuts are compared by the
++// colorspace that represents them instead of by address.
++HwcColorspace GamutColorspace(HwcColorspace colorspace) {
++  switch (colorspace) {
++    case HwcColorspace::kBt2020:
++    case HwcColorspace::kDciP3:
++      return colorspace;
++    default:
++      return HwcColorspace::kBt709;
+   }
+ }
+ 
+@@ -344,13 +355,17 @@ HalColorTransformMatrix ColorUtil::ToLinearCtm(
+   return ctm_out;
+ }
+ 
++bool ColorUtil::HasSameGamut(HwcColorspace a, HwcColorspace b) {
++  return a == b || GamutColorspace(a) == GamutColorspace(b);
++}
++
+ template <typename T>
+ std::shared_ptr<T> ColorUtil::GamutAdjustIfNeeded(
+     HwcColorspace src_colorspace, HwcColorspace dest_colorspace,
+     const std::shared_ptr<const HalColorTransformMatrix>
+         &color_transform_matrix,
+     CscCache &color_transform_cache) {
+-  if (src_colorspace == dest_colorspace) {
++  if (HasSameGamut(src_colorspace, dest_colorspace)) {
+     if constexpr (std::is_same_v<T, drm_color_ctm>) {
+       return ColorUtil::ToColorTransform3x3(color_transform_matrix);
+     } else if constexpr (std::is_same_v<T, drm_color_ctm_3x4>) {
+diff --git a/utils/ColorUtil.h b/utils/ColorUtil.h
+index 4a460f5..fb2ca8c 100644
+--- a/utils/ColorUtil.h
++++ b/utils/ColorUtil.h
+@@ -167,6 +167,10 @@ class ColorUtil {
+   static HalColorTransformMatrix ToLinearCtm(HalColorTransformMatrix ctm,
+                                              ColorMode mode);
+ 
++  // Whether two colorspaces have the same primaries. UNKNOWN (kDefault),
++  // BT.601 and BT.709 all use the BT.709/sRGB gamut.
++  static bool HasSameGamut(HwcColorspace a, HwcColorspace b);
++
+   // If required, adjust color transform matrix to handle gamut mapping
+   template <typename T>
+   static std::shared_ptr<T> GamutAdjustIfNeeded(
+diff --git a/utils/ColorUtilTest.cpp b/utils/ColorUtilTest.cpp
+index 2d3ae00..b879d1d 100644
+--- a/utils/ColorUtilTest.cpp
++++ b/utils/ColorUtilTest.cpp
+@@ -459,6 +459,21 @@ TEST(ColorUtilTest, ToDrmColorspaceMappings) {
+             DrmColorspace::kDefault);
+ }
+ 
++TEST(ColorUtilTest, HasSameGamut) {
++  EXPECT_TRUE(
++      ColorUtil::HasSameGamut(HwcColorspace::kDefault, HwcColorspace::kBt709));
++  EXPECT_TRUE(
++      ColorUtil::HasSameGamut(HwcColorspace::kBt601, HwcColorspace::kBt709));
++  EXPECT_TRUE(
++      ColorUtil::HasSameGamut(HwcColorspace::kDefault, HwcColorspace::kBt601));
++  EXPECT_FALSE(
++      ColorUtil::HasSameGamut(HwcColorspace::kBt709, HwcColorspace::kDciP3));
++  EXPECT_FALSE(
++      ColorUtil::HasSameGamut(HwcColorspace::kBt709, HwcColorspace::kBt2020));
++  EXPECT_FALSE(
++      ColorUtil::HasSameGamut(HwcColorspace::kDciP3, HwcColorspace::kBt2020));
++}
++
+ }  // namespace android::drm_hwcomposer
+ 
+ // NOLINTEND(readability-magic-numbers)
+\ No newline at end of file
+-- 
+2.56.1
+

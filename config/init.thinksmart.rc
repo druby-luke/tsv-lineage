@@ -8,6 +8,22 @@ service watchdogd /system/bin/watchdogd 10 20
     seclabel u:r:watchdogd:s0
     shutdown critical
 
+service vendor.thinksmart-fluence /vendor/bin/thinksmart_fluence_listener
+    class hal
+    user root
+    group root
+    capabilities
+    disabled
+
+on load_persist_props_action && property:persist.vendor.thinksmart.fluence.enabled=true
+    start vendor.thinksmart-fluence
+
+on property:init.svc.vendor.thinksmart-fluence=restarting
+    setprop vendor.thinksmart.fluence.ready false
+
+on property:init.svc.vendor.thinksmart-fluence=stopped
+    setprop vendor.thinksmart.fluence.ready false
+
 on early-init
     exec_start vendor.timekeep-initialize
 

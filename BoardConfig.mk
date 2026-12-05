@@ -79,6 +79,7 @@ BOARD_VENDOR_KERNEL_MODULES_LOAD := \
     qrtr.ko \
     qrtr-smd.ko \
     qcom_q6v5_pas.ko \
+    fastrpc.ko \
     q6afe-clocks.ko \
     snd-soc-apq8016-sbc.ko \
     snd-soc-msm8916-analog.ko \
@@ -86,6 +87,7 @@ BOARD_VENDOR_KERNEL_MODULES_LOAD := \
     q6afe-dai.ko \
     q6asm-dai.ko \
     q6routing.ko \
+    q6cvs.ko \
     q6voice-dai.ko \
     snd-soc-tas2781-i2c.ko \
     msm.ko \

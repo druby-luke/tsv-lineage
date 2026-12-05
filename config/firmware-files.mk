@@ -22,6 +22,16 @@ PRODUCT_COPY_FILES += \
     $(DEVICE_PATH)/firmware/qcom/msm8953/lenovo/cd-18781y/a506_zap.b02:$(TARGET_COPY_OUT_VENDOR)/firmware/qcom/msm8953/lenovo/cd-18781y/a506_zap.b02 \
     $(DEVICE_PATH)/firmware/qcom/msm8953/lenovo/cd-18781y/a506_zap.mdt:$(TARGET_COPY_OUT_VENDOR)/firmware/qcom/msm8953/lenovo/cd-18781y/a506_zap.mdt \
     $(DEVICE_PATH)/firmware/qcom/msm8953/lenovo/cd-18781y/tas5782mRCA1.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/qcom/msm8953/lenovo/cd-18781y/tas5782mRCA1.bin \
+    $(DEVICE_PATH)/firmware/thinksmart/fluence/fluence_voiceplus_module.so.1:$(TARGET_COPY_OUT_VENDOR)/firmware/thinksmart/fluence/fluence_voiceplus_module.so.1 \
+    $(DEVICE_PATH)/firmware/thinksmart/fluence/mmecns_module.so.1:$(TARGET_COPY_OUT_VENDOR)/firmware/thinksmart/fluence/mmecns_module.so.1 \
+    $(DEVICE_PATH)/firmware/thinksmart/fluence/recognition-audproc.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/thinksmart/fluence/recognition-audproc.bin \
+    $(DEVICE_PATH)/firmware/thinksmart/fluence/voip-cvp-device.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/thinksmart/fluence/voip-cvp-device.bin \
+    $(DEVICE_PATH)/firmware/thinksmart/fluence/voip-cvp-static.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/thinksmart/fluence/voip-cvp-static.bin \
+    $(DEVICE_PATH)/firmware/thinksmart/fluence/voip-cvp-static.cols:$(TARGET_COPY_OUT_VENDOR)/firmware/thinksmart/fluence/voip-cvp-static.cols \
+    $(DEVICE_PATH)/firmware/thinksmart/fluence/voip-cvp-dynamic.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/thinksmart/fluence/voip-cvp-dynamic.bin \
+    $(DEVICE_PATH)/firmware/thinksmart/fluence/voip-cvp-dynamic.cols:$(TARGET_COPY_OUT_VENDOR)/firmware/thinksmart/fluence/voip-cvp-dynamic.cols \
+    $(DEVICE_PATH)/firmware/thinksmart/fluence/voip-cvs-static.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/thinksmart/fluence/voip-cvs-static.bin \
+    $(DEVICE_PATH)/firmware/thinksmart/fluence/voip-cvs-static.cols:$(TARGET_COPY_OUT_VENDOR)/firmware/thinksmart/fluence/voip-cvs-static.cols \
     $(DEVICE_PATH)/firmware/venus.b00:$(TARGET_COPY_OUT_VENDOR)/firmware/venus.b00 \
     $(DEVICE_PATH)/firmware/venus.b01:$(TARGET_COPY_OUT_VENDOR)/firmware/venus.b01 \
     $(DEVICE_PATH)/firmware/venus.b02:$(TARGET_COPY_OUT_VENDOR)/firmware/venus.b02 \

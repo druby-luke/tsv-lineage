@@ -1,8 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: druby-luke <11366524+druby-luke@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 19:09:15 +0100
-Subject: [PATCH 5/7] drm_hwcomposer: client-compose layers that no plane can
- take
+Subject: [PATCH] drm_hwcomposer: client-compose layers that no plane can take
 
 GenericCompositionPlanner only moved a layer to client composition for its
 SF type, a missing framebuffer, GPU CTM or forced GPU scaling. A layer that
@@ -26,16 +25,16 @@ Assisted-by: LLM
  4 files changed, 20 insertions(+)
 
 diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
-index a4dd7fe..ae0bf2f 100644
+index 24a7094..981a811 100644
 --- a/compositor/GenericCompositionPlanner.cpp
 +++ b/compositor/GenericCompositionPlanner.cpp
-@@ -237,6 +237,8 @@ bool GenericCompositionPlanner::IsClientLayer(const ICompositorDisplay* display,
+@@ -172,6 +172,8 @@ bool GenericCompositionPlanner::IsClientLayer(const ICompositorDisplay* display,
                                                const HwcLayer* layer) {
    return !HardwareSupportsLayerType(layer->GetSfType()) ||
           !layer->IsLayerUsableAsDevice() || display->CtmByGpu() ||
 +         (layer->GetLayerData().bi &&
 +          !display->IsLayerSupportedByAnyPlane(layer->GetLayerData())) ||
-          (layer->GetLayerData().pi.RequireScalingOrPhasing() &&
+          (layer->RequireScalingOrPhasing() &&
            display->ForcedScalingWithGpu());
  }
 diff --git a/compositor/ICompositorDisplay.h b/compositor/ICompositorDisplay.h
@@ -64,10 +63,10 @@ index 73a4767..ccff12d 100644
  
    // Returns the currently configured display resolution as {width, height}.
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index 92aab46..e203a81 100644
+index 808cf32..6ab9904 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
-@@ -1624,6 +1624,16 @@ bool HwcDisplay::ForcedScalingWithGpu() const {
+@@ -1626,6 +1626,16 @@ bool HwcDisplay::ForcedScalingWithGpu() const {
    return hwc_->GetResMan().ForcedScalingWithGpu();
  }
  

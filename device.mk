@@ -27,6 +27,11 @@ $(call inherit-product, device/mainline/qcom-common/mainline_qcom-common.mk)
 $(call inherit-product, frameworks/native/build/phone-xhdpi-2048-dalvik-heap.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
 $(call soong_config_set,mainline_common_libinit,set_properties_from,devicetree)
+$(call soong_config_set_bool,tinyhal,thinksmart_fluence,true)
+
+ifeq ($(THINKSMART_VOICE_AEC),true)
+$(call soong_config_set_bool,tinyhal,voice_aec,true)
+endif
 
 PRODUCT_SHIPPING_API_LEVEL := 27
 PRODUCT_AAPT_CONFIG := normal large xlarge hdpi xhdpi
@@ -44,6 +49,7 @@ PRODUCT_PACKAGES += \
     init.thinksmart.rc \
     init.recovery.thinksmart.rc \
     ThinkSmartSettings \
+    thinksmart_fluence_listener \
     tsv-buttons \
     thinksmart_gpu_watchdog \
     watchdogd \
@@ -109,13 +115,14 @@ PRODUCT_SYSTEM_PROPERTIES += \
 # scroll 34 -> 58 fps with the cap). Nothing in the platform asks for MSAA configs. To compare:
 # setprop debug.mesa.egl.max.samples 4 (debug. wins over vendor.), restart the app.
 PRODUCT_VENDOR_PROPERTIES += \
+    persist.vendor.thinksmart.fluence.enabled=true \
     ro.hardware.camera=libcamera \
     ro.surface_flinger.supports_background_blur=0 \
     ro.vendor.qcom.soc.enable_modem_services=0 \
     vendor.hwc.drm.ctm=DRM_OR_GPU \
     vendor.mesa.egl.max.samples=0 \
     vendor.hwc.drm.scale_with_gpu=1 \
-    vendor.hwc.drm.snap_subpixel_crop=1 \
+    vendor.hwc.drm.scaling_gpu_hold_ms=750 \
     vendor.powerhal.disp.idle_support=0 \
     vendor.powerhal.interaction.min=1000 \
     vendor.powerhal.interaction.max=2000 \

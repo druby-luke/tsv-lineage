@@ -6,6 +6,7 @@
 /dev/block/mmcblk0p31 u:object_r:metadata_block_device:s0
 /dev/block/mmcblk0p51 u:object_r:userdata_block_device:s0
 /dev/cpu_dma_latency u:object_r:vendor_thinksmart_cpu_latency_device:s0
+/dev/thinksmart-adsp-listener u:object_r:vendor_thinksmart_adsp_device:s0
 
 /mnt/vendor/persist(/.*)? u:object_r:vendor_thinksmart_persist_file:s0
 /mnt/vendor/persist-overlayfs-(upperdir|workdir)(/.*)? u:object_r:vendor_thinksmart_persist_file:s0
@@ -14,4 +15,6 @@
 
 /vendor/bin/tsv-buttons u:object_r:tsv_buttons_exec:s0
 /vendor/bin/thinksmart_gpu_watchdog u:object_r:vendor_thinksmart_gpu_watchdog_exec:s0
+/vendor/bin/thinksmart_fluence_listener u:object_r:vendor_thinksmart_fluence_exec:s0
+/vendor/firmware/thinksmart/fluence(/.*)? u:object_r:vendor_thinksmart_fluence_file:s0
 /data/vendor/thinksmart_gpu_watchdog(/.*)? u:object_r:vendor_thinksmart_gpu_watchdog_data_file:s0

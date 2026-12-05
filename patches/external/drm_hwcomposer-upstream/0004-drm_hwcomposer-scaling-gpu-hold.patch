@@ -1,0 +1,464 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:07:28 +0100
+Subject: [PATCH] hwc: optionally keep a layer on the GPU for a while after it
+ needed scaling
+
+On a KMS driver without a scaler (msm8953 DPU), vendor.hwc.drm.scale_with_gpu=1
+sends layers that need scaling or sub-pixel phasing to client composition.
+A layer that moves with fractional positions needs that only in some frames:
+SurfaceFlinger rounds its display frame outwards (a 640 px wide SurfaceView
+at x = 38.6 gets a 641 px wide frame) or gives it a fractional crop. The
+layer then alternates between a plane and the GPU, the composition plan
+changes from frame to frame, and on a ThinkSmart View moving SurfaceViews
+dropped from ~60 to ~48 fps.
+
+With vendor.hwc.drm.scaling_gpu_hold_ms=N, a layer is treated as needing
+scaling until N ms after the last frame in which its geometry needed
+scaling or phasing, so it stays on the GPU while it moves and returns to a
+plane once it has been still for N ms. The source crop and display frame
+requested by SurfaceFlinger are never changed. Default 0 (off).
+
+Tests: a fractional crop and a deliberate 640 -> 641 px scale keep their
+geometry and are client composited; the hold expires after N ms; no hold
+when disabled or without scale_with_gpu.
+---
+ Android.bp                               |   2 +
+ compositor/CompositorTestUtils.cpp       |   7 +
+ compositor/CompositorTestUtils.h         |   6 +
+ compositor/GenericCompositionPlanner.cpp |   2 +-
+ compositor/mapper/MapperUtils.cpp        |   2 +-
+ hwc/HwcLayer.cpp                         |  25 ++-
+ hwc/HwcLayer.h                           |  19 +++
+ hwc/HwcLayerTest.cpp                     | 198 +++++++++++++++++++++++
+ utils/properties.cpp                     |   8 +
+ utils/properties.h                       |   1 +
+ 10 files changed, 267 insertions(+), 3 deletions(-)
+ create mode 100644 hwc/HwcLayerTest.cpp
+
+diff --git a/Android.bp b/Android.bp
+index d1b0857..3da73f1 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -308,6 +308,7 @@ cc_test_host {
+         "compositor/FlatteningEventAtomReporter.cpp",
+         "compositor/FrameTimeHistory.cpp",
+         "compositor/FrameTimeHistoryTest.cpp",
++        "compositor/GenericCompositionPlanner.cpp",
+         "compositor/GenericLayerMapperCompositionPlanner.cpp",
+         "compositor/GenericLayerMapperCompositionPlannerTest.cpp",
+         "compositor/IntelMappingValidator.cpp",
+@@ -342,6 +343,7 @@ cc_test_host {
+         "hwc/HwcDisplayConfigs.cpp",
+         "hwc/HwcDisplayConfigsGeneratorTest.cpp",
+         "hwc/HwcLayer.cpp",
++        "hwc/HwcLayerTest.cpp",
+         "stats/Stats.cpp",
+         "stats/StatsTest.cpp",
+         "tests/backend_test_stub.cpp",
+diff --git a/compositor/CompositorTestUtils.cpp b/compositor/CompositorTestUtils.cpp
+index 15cca08..1100050 100644
+--- a/compositor/CompositorTestUtils.cpp
++++ b/compositor/CompositorTestUtils.cpp
+@@ -68,4 +68,11 @@ HwcLayer CompositorTestUtils::CreateLayer(ICompositorDisplay* display,
+ 
+   return layer;
+ }
++
++void CompositorTestUtils::SetScalingGpuHold(
++    HwcLayer& layer, std::chrono::steady_clock::duration hold,
++    std::chrono::steady_clock::time_point (*now)()) {
++  layer.scaling_gpu_hold_ = hold;
++  layer.now_ = now;
++}
+ }  // namespace android::drm_hwcomposer
+\ No newline at end of file
+diff --git a/compositor/CompositorTestUtils.h b/compositor/CompositorTestUtils.h
+index 534fc37..685fde5 100644
+--- a/compositor/CompositorTestUtils.h
++++ b/compositor/CompositorTestUtils.h
+@@ -92,6 +92,12 @@ class CompositorTestUtils {
+                               float alpha = 1.0F,
+                               uint32_t buffer_format = DRM_FORMAT_RGBA8888,
+                               bool is_active = false);
++
++  // Sets the scaling GPU hold of |layer| (normally from
++  // vendor.hwc.drm.scaling_gpu_hold_ms) and its clock source.
++  static void SetScalingGpuHold(HwcLayer& layer,
++                                std::chrono::steady_clock::duration hold,
++                                std::chrono::steady_clock::time_point (*now)());
+ };
+ 
+ }  // namespace android::drm_hwcomposer
+\ No newline at end of file
+diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
+index 9508236..24a7094 100644
+--- a/compositor/GenericCompositionPlanner.cpp
++++ b/compositor/GenericCompositionPlanner.cpp
+@@ -172,7 +172,7 @@ bool GenericCompositionPlanner::IsClientLayer(const ICompositorDisplay* display,
+                                               const HwcLayer* layer) {
+   return !HardwareSupportsLayerType(layer->GetSfType()) ||
+          !layer->IsLayerUsableAsDevice() || display->CtmByGpu() ||
+-         (layer->GetLayerData().pi.RequireScalingOrPhasing() &&
++         (layer->RequireScalingOrPhasing() &&
+           display->ForcedScalingWithGpu());
+ }
+ 
+diff --git a/compositor/mapper/MapperUtils.cpp b/compositor/mapper/MapperUtils.cpp
+index c6f2a13..60bd45e 100644
+--- a/compositor/mapper/MapperUtils.cpp
++++ b/compositor/mapper/MapperUtils.cpp
+@@ -45,7 +45,7 @@ bool MustBeClientComposited(const ICompositorDisplay* display,
+   // request a change.
+   return !HardwareSupportsLayerType(layer->GetSfType()) ||
+          !layer->IsLayerUsableAsDevice() || display->CtmByGpu() ||
+-         (layer->GetLayerData().pi.RequireScalingOrPhasing() &&
++         (layer->RequireScalingOrPhasing() &&
+           display->ForcedScalingWithGpu());
+ }
+ 
+diff --git a/hwc/HwcLayer.cpp b/hwc/HwcLayer.cpp
+index 71b5aa4..c2cb218 100644
+--- a/hwc/HwcLayer.cpp
++++ b/hwc/HwcLayer.cpp
+@@ -23,14 +23,22 @@
+ #include "compositor/LayerData.h"
+ #include "drm/DrmDevice.h"
+ #include "utils/log.h"
++#include "utils/properties.h"
+ 
+ namespace android::drm_hwcomposer {
+ 
+ HwcLayer::HwcLayer(ICompositorDisplay* parent_display)
+-    : parent_(parent_display) {
++    : scaling_gpu_hold_(
++          std::chrono::milliseconds(Properties::ScalingGpuHoldMs())),
++      parent_(parent_display) {
+ }
+ 
+ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
++  const bool geometry_changes = layer_properties.source_crop ||
++                                layer_properties.display_frame;
++  const bool scaled_before = geometry_changes &&
++                             layer_data_.pi.RequireScalingOrPhasing();
++
+   if (layer_properties.buffer) {
+     if (layer_data_.fb != layer_properties.buffer->fb) {
+       layer_data_.frame_time_history.AddFrameTime();
+@@ -81,11 +89,26 @@ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
+     brightness_ = layer_properties.brightness;
+   }
+ 
++  // Remember when the layer last needed scaling or phasing, also at the
++  // moment it stops needing it: the hold starts from there.
++  if (geometry_changes &&
++      (scaled_before || layer_data_.pi.RequireScalingOrPhasing())) {
++    last_scaling_or_phasing_ = now_();
++  }
++
+   if (has_buffer_set_) {
+     PopulateLayerData();
+   }
+ }
+ 
++bool HwcLayer::RequireScalingOrPhasing() const {
++  if (layer_data_.pi.RequireScalingOrPhasing()) {
++    return true;
++  }
++  return scaling_gpu_hold_.count() > 0 && last_scaling_or_phasing_ &&
++         now_() - *last_scaling_or_phasing_ < scaling_gpu_hold_;
++}
++
+ void HwcLayer::PopulateLayerData() {
+   if (!layer_data_.bi) {
+     ALOGE("Internal error: PopulateLayerData called without valid bi.");
+diff --git a/hwc/HwcLayer.h b/hwc/HwcLayer.h
+index 95e7b6d..cdc8c25 100644
+--- a/hwc/HwcLayer.h
++++ b/hwc/HwcLayer.h
+@@ -16,6 +16,7 @@
+ 
+ #pragma once
+ 
++#include <chrono>
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
+@@ -114,7 +115,18 @@ class HwcLayer {
+   // client-composited.
+   uint32_t GetPixOps() const;
+ 
++  // Whether the layer needs scaling or sub-pixel phasing now, or did so less
++  // than vendor.hwc.drm.scaling_gpu_hold_ms ago. Meant for drivers that cannot
++  // scale (vendor.hwc.drm.scale_with_gpu=1): a layer that moves with
++  // fractional positions needs scaling or phasing only in some frames, and
++  // moving it between the GPU and a plane in alternate frames costs more than
++  // keeping it on the GPU until it has been still for a while. The geometry
++  // requested by SurfaceFlinger is never changed.
++  bool RequireScalingOrPhasing() const;
++
+  private:
++  using Clock = std::chrono::steady_clock;
++
+   void PopulateLayerData();
+ 
+   friend class CompositorTestUtils;
+@@ -127,6 +139,13 @@ class HwcLayer {
+   uint32_t z_order_ = 0;
+   LayerData layer_data_;
+ 
++  // Last time the geometry needed scaling or phasing, see
++  // RequireScalingOrPhasing().
++  std::optional<Clock::time_point> last_scaling_or_phasing_;
++  Clock::duration scaling_gpu_hold_;
++  // Clock source, replaceable in tests.
++  Clock::time_point (*now_)() = &Clock::now;
++
+   /* The following buffer data can have 2 sources:
+    * 1 - Mapper@4 metadata API
+    * 2 - HWC@2 API
+diff --git a/hwc/HwcLayerTest.cpp b/hwc/HwcLayerTest.cpp
+new file mode 100644
+index 0000000..633eda5
+--- /dev/null
++++ b/hwc/HwcLayerTest.cpp
+@@ -0,0 +1,198 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "hwc/HwcLayer.h"
++
++#include <gmock/gmock.h>
++#include <gtest/gtest.h>
++
++#include <chrono>
++#include <vector>
++
++#include "compositor/CompositionPlanner.h"
++#include "compositor/CompositorTestUtils.h"
++#include "compositor/GenericCompositionPlanner.h"
++#include "compositor/LayerData.h"
++#include "compositor/mapper/MapperUtils.h"
++#include "drm/CommitStatus.h"
++
++// NOLINTBEGIN(readability-magic-numbers)
++
++namespace android::drm_hwcomposer {
++namespace {
++
++using ::testing::NiceMock;
++using ::testing::Return;
++using std::chrono::milliseconds;
++
++using Clock = std::chrono::steady_clock;
++
++Clock::time_point fake_now;
++Clock::time_point FakeNow() {
++  return fake_now;
++}
++
++constexpr auto kHold = milliseconds(750);
++
++class HwcLayerScalingTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    fake_now = Clock::time_point{} + std::chrono::hours(1);
++    ON_CALL(display_, ForcedScalingWithGpu()).WillByDefault(Return(true));
++    ON_CALL(display_, CtmByGpu()).WillByDefault(Return(false));
++  }
++
++  HwcLayer CreateLayer() {
++    HwcLayer layer = CompositorTestUtils::
++        CreateLayer(&display_,
++                    IRect{.left = 0, .top = 0, .right = 640, .bottom = 480},
++                    /*z_order=*/0, CompositionType::kDevice);
++    CompositorTestUtils::SetScalingGpuHold(layer, kHold, &FakeNow);
++    return layer;
++  }
++
++  static void SetGeometry(HwcLayer& layer, FRect crop, IRect frame) {
++    HwcLayer::LayerProperties props;
++    props.source_crop = SrcRectInfo{.f_rect = crop};
++    props.display_frame = DstRectInfo{.i_rect = frame};
++    layer.SetLayerProperties(props);
++  }
++
++  NiceMock<MockCompositorDisplay> display_;
++};
++
++// A fractional source crop is sent as requested and the layer goes to the GPU.
++TEST_F(HwcLayerScalingTest, FractionalCropIsKeptAndClientComposited) {
++  HwcLayer layer = CreateLayer();
++  const FRect crop{.left = 20.25F, .top = 0, .right = 659.75F, .bottom = 480};
++  const IRect frame{.left = 0, .top = 0, .right = 640, .bottom = 480};
++  SetGeometry(layer, crop, frame);
++
++  EXPECT_EQ(layer.GetLayerData().pi.source_crop.f_rect, crop);
++  EXPECT_EQ(layer.GetLayerData().pi.display_frame.i_rect, frame);
++  EXPECT_TRUE(layer.RequireScalingOrPhasing());
++  EXPECT_TRUE(MustBeClientComposited(&display_, &layer));
++}
++
++// A deliberate 640 -> 641 px scale keeps its last destination column.
++TEST_F(HwcLayerScalingTest, OnePixelScaleKeepsLastColumn) {
++  HwcLayer layer = CreateLayer();
++  const FRect crop{.left = 0, .top = 0, .right = 640, .bottom = 480};
++  const IRect frame{.left = 100, .top = 0, .right = 741, .bottom = 480};
++  SetGeometry(layer, crop, frame);
++
++  EXPECT_EQ(layer.GetLayerData().pi.source_crop.f_rect, crop);
++  EXPECT_EQ(layer.GetLayerData().pi.display_frame.i_rect, frame);
++  EXPECT_TRUE(layer.RequireScalingOrPhasing());
++  EXPECT_TRUE(MustBeClientComposited(&display_, &layer));
++}
++
++// After the geometry stops needing scaling, the layer stays on the GPU for the
++// hold time and then may use a plane again.
++TEST_F(HwcLayerScalingTest, HoldExpiresAfterLastScaledGeometry) {
++  HwcLayer layer = CreateLayer();
++  const FRect crop{.left = 0, .top = 0, .right = 640, .bottom = 480};
++  SetGeometry(layer, crop,
++              IRect{.left = 38, .top = 0, .right = 679, .bottom = 480});
++  EXPECT_TRUE(MustBeClientComposited(&display_, &layer));
++
++  fake_now += milliseconds(100);
++  const IRect whole{.left = 40, .top = 0, .right = 680, .bottom = 480};
++  SetGeometry(layer, crop, whole);
++  EXPECT_FALSE(layer.GetLayerData().pi.RequireScalingOrPhasing());
++  EXPECT_TRUE(layer.RequireScalingOrPhasing());
++
++  fake_now += kHold - milliseconds(1);
++  EXPECT_TRUE(MustBeClientComposited(&display_, &layer));
++
++  fake_now += milliseconds(1);
++  EXPECT_FALSE(layer.RequireScalingOrPhasing());
++  EXPECT_FALSE(MustBeClientComposited(&display_, &layer));
++  EXPECT_EQ(layer.GetLayerData().pi.display_frame.i_rect, whole);
++}
++
++// A layer that never needed scaling is not held.
++TEST_F(HwcLayerScalingTest, UnscaledLayerIsNotHeld) {
++  HwcLayer layer = CreateLayer();
++  SetGeometry(layer, FRect{.left = 0, .top = 0, .right = 640, .bottom = 480},
++              IRect{.left = 10, .top = 0, .right = 650, .bottom = 480});
++  EXPECT_FALSE(layer.RequireScalingOrPhasing());
++  EXPECT_FALSE(MustBeClientComposited(&display_, &layer));
++}
++
++// With the hold off (the default), only the current geometry counts.
++TEST_F(HwcLayerScalingTest, NoHoldWhenDisabled) {
++  HwcLayer layer = CreateLayer();
++  CompositorTestUtils::SetScalingGpuHold(layer, Clock::duration::zero(),
++                                         &FakeNow);
++  const FRect crop{.left = 0, .top = 0, .right = 640, .bottom = 480};
++  SetGeometry(layer, crop,
++              IRect{.left = 38, .top = 0, .right = 679, .bottom = 480});
++  EXPECT_TRUE(layer.RequireScalingOrPhasing());
++  SetGeometry(layer, crop,
++              IRect{.left = 40, .top = 0, .right = 680, .bottom = 480});
++  EXPECT_FALSE(layer.RequireScalingOrPhasing());
++}
++
++// Without scale_with_gpu the hold does not force client composition.
++TEST_F(HwcLayerScalingTest, NotClientCompositedWithoutScaleWithGpu) {
++  ON_CALL(display_, ForcedScalingWithGpu()).WillByDefault(Return(false));
++  HwcLayer layer = CreateLayer();
++  SetGeometry(layer, FRect{.left = 0, .top = 0, .right = 640, .bottom = 480},
++              IRect{.left = 38, .top = 0, .right = 679, .bottom = 480});
++  EXPECT_FALSE(MustBeClientComposited(&display_, &layer));
++}
++
++// The planner the generic backend uses keeps a held layer on the GPU and
++// gives it a plane again once the hold has expired.
++TEST_F(HwcLayerScalingTest, GenericPlannerHonoursHold) {
++  HwcLayer background = CreateLayer();
++  HwcLayer moving = CreateLayer();
++  const FRect crop{.left = 0, .top = 0, .right = 640, .bottom = 480};
++  SetGeometry(moving, crop,
++              IRect{.left = 38, .top = 0, .right = 679, .bottom = 480});
++  fake_now += milliseconds(16);
++  SetGeometry(moving, crop,
++              IRect{.left = 40, .top = 0, .right = 680, .bottom = 480});
++
++  ON_CALL(display_, GetOrderLayersByZPos())
++      .WillByDefault(
++          Return(std::vector<const HwcLayer*>{&background, &moving}));
++  ON_CALL(display_, GetFlatCon()).WillByDefault(Return(nullptr));
++  ON_CALL(display_, UseColorPipeline()).WillByDefault(Return(false));
++  ON_CALL(display_, GetCursorPlane()).WillByDefault(Return(nullptr));
++  ON_CALL(display_, TestComposition(::testing::_))
++      .WillByDefault(Return(CommitStatus::Success()));
++
++  GenericCompositionPlanner planner;
++  auto held = planner.ValidateDisplay(&display_);
++  EXPECT_EQ(held.composition.composition_types.at(&moving),
++            CompositionType::kClient);
++  EXPECT_EQ(held.composition.composition_types.at(&background),
++            CompositionType::kDevice);
++
++  fake_now += kHold;
++  auto released = planner.ValidateDisplay(&display_);
++  EXPECT_EQ(released.composition.composition_types.at(&moving),
++            CompositionType::kDevice);
++  EXPECT_EQ(released.composition.composition_types.at(&background),
++            CompositionType::kDevice);
++}
++
++}  // namespace
++}  // namespace android::drm_hwcomposer
++
++// NOLINTEND(readability-magic-numbers)
+diff --git a/utils/properties.cpp b/utils/properties.cpp
+index fe2b6ea..0166ef4 100644
+--- a/utils/properties.cpp
++++ b/utils/properties.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "properties.h"
+ 
++#include <algorithm>
+ #include <optional>
+ #include <string>
+ 
+@@ -158,6 +159,13 @@ auto Properties::ScaleWithGpu() -> bool {
+   return (property_get_bool("vendor.hwc.drm.scale_with_gpu", 0) != 0);
+ }
+ 
++auto Properties::ScalingGpuHoldMs() -> int32_t {
++  static const int32_t kHoldMs = std::max(
++      0, static_cast<int32_t>(property_get_int32(
++             "vendor.hwc.drm.scaling_gpu_hold_ms", 0)));
++  return kHoldMs;
++}
++
+ auto Properties::EnableVirtualDisplay() -> bool {
+   return (property_get_bool("vendor.hwc.drm.enable_virtual_display", 0) != 0);
+ }
+diff --git a/utils/properties.h b/utils/properties.h
+index d19d42d..9914eeb 100644
+--- a/utils/properties.h
++++ b/utils/properties.h
+@@ -32,6 +32,7 @@ class Properties {
+   static auto InternalDisplayNames() -> std::string;
+   static auto UseOverlayPlanes() -> bool;
+   static auto ScaleWithGpu() -> bool;
++  static auto ScalingGpuHoldMs() -> int32_t;
+   static auto EnableVirtualDisplay() -> bool;
+   static auto EnableExternalDisplays() -> bool;
+   static auto EnableHdcpOnHotplug() -> bool;
+-- 
+2.56.1
+

@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Wed, 02 Dec 2026 18:12:58 -0800
+Subject: [PATCH] audio: select ThinkSmart Fluence for voice recognition
+
+Use the ThinkSmart capture mixer switch for compatible built-in mic
+recognition streams once the ADSP listener is registered. Clear it for
+other sources and before relinquishing the PCM. No change for other devices.
+
+Source: local ThinkSmart View ADSP bring-up.
+Reference: https://github.com/salaman/tsv-lineage/issues/19
+Base-commit: e2e5a2ecdeb20b99d5f5ad4a3472c96c45faeaa5
+---
+ audio/Android.bp |  3 +++
+ audio/audio_hw.c | 51 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 54 insertions(+)
+
+diff --git a/audio/Android.bp b/audio/Android.bp
+index b1db1b3..2d18f27 100644
+--- a/audio/Android.bp
++++ b/audio/Android.bp
+@@ -71,2 +71,5 @@ cc_library_shared {
+         default: ["-DIN_CHANNEL_COUNT_DEFAULT=1"],
++    }) + select(soong_config_variable("tinyhal", "thinksmart_fluence"), {
++        true: ["-DTINYHAL_THINKSMART_FLUENCE"],
++        default: [],
+     }) + select(soong_config_variable("tinyhal", "in_rate_default"), {
+diff --git a/audio/audio_hw.c b/audio/audio_hw.c
+index 911606a..9333d0e 100644
+--- a/audio/audio_hw.c
++++ b/audio/audio_hw.c
+@@ -235,2 +235,6 @@ struct stream_in_pcm {
+     struct pcm *pcm;
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    audio_source_t capture_source;
++    struct mixer_ctl *fluence_switch;
++#endif
+ 
+@@ -1809,2 +1813,23 @@ static unsigned int in_pcm_cfg_rate(struct stream_in_pcm *in)
+ 
++#ifdef TINYHAL_THINKSMART_FLUENCE
++static void select_thinksmart_fluence(struct stream_in_pcm *in, const struct pcm_config *config)
++{
++    if (in->common.hw->device_number != 1)
++        return;
++
++    const bool enable = in->capture_source == AUDIO_SOURCE_VOICE_RECOGNITION &&
++            get_current_routes(in->common.hw) == AUDIO_DEVICE_IN_BUILTIN_MIC &&
++            config->format == PCM_FORMAT_S16_LE && config->rate == 48000 &&
++            property_get_bool("vendor.thinksmart.fluence.ready", false);
++    struct mixer *mixer = get_mixer(in->common.dev->cm);
++    struct mixer_ctl *ctl = mixer ? mixer_get_ctl_by_name(mixer, "ThinkSmart Fluence Capture Switch") : NULL;
++
++    if (ctl && mixer_ctl_set_value(ctl, 0, enable) == 0) {
++        in->fluence_switch = enable ? ctl : NULL;
++    } else if (enable || ctl) {
++        ALOGW("Could not select ThinkSmart Fluence mode %d", enable);
++    }
++}
++#endif
++
+ static unsigned int in_pcm_cfg_channel_count(struct stream_in_pcm *in)
+@@ -1827,2 +1852,9 @@ static void do_in_pcm_standby(struct stream_in_pcm *in)
+     if (!in->common.standby) {
++#ifdef TINYHAL_THINKSMART_FLUENCE
++        if (in->fluence_switch) {
++            if (mixer_ctl_set_value(in->fluence_switch, 0, 0) != 0)
++                ALOGW("Could not clear ThinkSmart Fluence mode");
++            in->fluence_switch = NULL;
++        }
++#endif
+         pcm_close(in->pcm);
+@@ -1906,2 +1938,6 @@ static int do_open_pcm_input(struct stream_in_pcm *in)
+     }
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    /* Select the graph after claiming the PCM but before its first prepare. */
++    select_thinksmart_fluence(in, &config);
++#endif
+     ALOGV("-do_open_pcm_input");
+@@ -1942,2 +1978,8 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
+ 
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    if (new_source != in->capture_source &&
++            (new_source == AUDIO_SOURCE_VOICE_RECOGNITION ||
++             in->capture_source == AUDIO_SOURCE_VOICE_RECOGNITION))
++        do_in_pcm_standby(in);
++#endif
+     if (!in->common.standby) {
+@@ -1948,2 +1990,5 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
+     if (in->common.input_source == new_source) {
++#ifdef TINYHAL_THINKSMART_FLUENCE
++        in->capture_source = new_source;
++#endif
+         ALOGV("input source not changed");
+@@ -2004,2 +2049,5 @@ static int change_input_source_locked(struct stream_in_pcm *in, const char *valu
+         in->common.input_source = new_source;
++#ifdef TINYHAL_THINKSMART_FLUENCE
++        in->capture_source = new_source;
++#endif
+         *was_changed = true;
+@@ -2398,7 +2446,10 @@ static int adev_open_input_stream_v3(struct audio_hw_device *dev,
+     ret = do_init_in_pcm(in, config);
+     if (ret < 0) {
+         goto fail;
+     }
++#ifdef TINYHAL_THINKSMART_FLUENCE
++    in->capture_source = source;
++#endif
+ 
+     *stream_in = &in->common.stream;
+     return 0;

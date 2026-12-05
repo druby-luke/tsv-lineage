@@ -141,6 +141,25 @@ command above with the speaker DSP file:
 adb exec-out cat /dev/block/by-name/modem > private/modem.img
 ```
 
+### Add the private Fluence firmware
+
+Fluence is included in the standard build. Use a raw stock Android vendor
+image and Lenovo's `adspso.bin` (or read `dsp` with `edl r dsp private/dsp.img`)
+as the inputs below. Move any existing
+`$DEVICE/firmware/thinksmart/fluence` directory aside first; the extractor
+will not overwrite it.
+
+```sh
+python3 "$DEVICE/tools/extract-fluence.py" --stock-dsp "$PRIVATE/dsp.img" \
+  "$PRIVATE/stock-vendor.img" "$DEVICE/firmware"
+```
+
+To reuse the packaged files from a private vendor image with both Fluence
+routes, pass that image and omit `--stock-dsp`. For older or recognition-only
+vendor images, use the stock inputs. The extractor requires matching hashes.
+Keep the inputs and built vendor images private. See [Fluence audio](audio/fluence/README.md)
+for runtime behavior and diagnostics.
+
 ## 4. Build Android images
 
 ```sh
@@ -154,6 +173,10 @@ dependencies such as kernel modules.
 
 Boots are quiet by default; ADB `logcat` and `dmesg` remain available. For
 on-screen diagnostics, export `THINKSMART_BOOT_CONSOLE=true` before `lunch`.
+
+For the experimental software echo cancellation build, export
+`THINKSMART_VOICE_AEC=true` before `lunch` and build `vendorimage`.
+Unset the variable for the standard build.
 
 Set the output paths and add Android's host tools to `PATH`:
 
