@@ -1,10 +1,12 @@
-> **Fork by [druby-luke](https://github.com/druby-luke), branch `b49`.** Based on [salaman/tsv-lineage](https://github.com/salaman/tsv-lineage) `main` 2d74216 (merged). Changes compared to upstream:
-> - **Night Light: no flicker when rotating and no stutter**: `vendor.hwc.drm.ctm=DRM_OR_IGNORE` keeps the Night Light matrix on the DPU CTM all the time (SurfaceFlinger skips client colour transforms), so nothing switches and frames keep using planes. Colour inversion is not supported in this mode. (PR #9; the earlier `ctm=GPU` patch is dropped.)
-> - **Mic-mute button and camera slider as power button**, configurable in Settings > System > Buttons: `buttons/tsv-buttons` service (uinput KEY_POWER, EPOLLWAKEUP), `tsvsettings/`, `sepolicy/tsv_buttons.te`, kernel patch `0055` (gpio-keys `wakeup-source`; upstream now uses 0034–0054). Opening the slider no longer launches the camera app. (PR #3)
-> - **CPU idle-latency limit also during app launches**, and held for 400 ms instead of 250 ms after a touch (`config/powerhint.json`): merged upstream as #7.
+> **Fork by [druby-luke](https://github.com/druby-luke), branch `b50`.** Based on [salaman/tsv-lineage](https://github.com/salaman/tsv-lineage) `main` 2d74216, with LineageOS 24.0 locked at 2026-12-05 (December 2026 security patches). Changes compared to upstream:
+> - **LineageOS December 2026 security update**: `manifests/locked.xml` regenerated (86 projects moved). Two upstream patches dropped because LineageOS fixed the same thing (ffmpeg codec xml, unanchored flash LED rule); the others rebased.
+> - **Mic-mute button and camera slider as power button**, configurable in Settings > System > Buttons: `buttons/tsv-buttons` service (uinput KEY_POWER, EPOLLWAKEUP), `tsvsettings/`, `sepolicy/tsv_buttons.te`, kernel patch `0076` (gpio-keys `wakeup-source`). Opening the slider no longer launches the camera app.
+> - **Adreno 506 on a single GPU ring** (kernel `0073`, no preemption) against CP opcode lockups (PR #11, draft). `0075` only adds a test parameter `msm.a5xx_nr_rings` (default 0 = no change) for the 4-ring vs 1-ring comparison; drop it once #11 is decided.
+> - **Hardware composer**: layers that no plane can take are composed on the GPU on their own instead of the whole frame (drm_hwcomposer `0005`). Kernel `0074` adds the QSEED2 scaler of the VIG pipe; it is off by default (`vendor.hwc.drm.scale_with_gpu=1`), enable with `setprop vendor.hwc.drm.scale_with_gpu 0`.
+> - **Memory and I/O**: MGLRU on, BFQ I/O scheduler for the eMMC (background I/O priorities take effect), a few unused desktop kernel features off (`kconfigs/thinksmart.config`, `config/init.thinksmart.rc`).
 > - **Settings in single pane in portrait**, two-pane only in landscape. (PR #6)
 > - **Animations 0.5x and no blur** as defaults (SettingsProvider overlay, `ro.surface_flinger.supports_background_blur=0`)
-> - **Auto-rotate off by default**, **Aperture** camera app added, **LineageOS Updater removed** (no OTA server)
+> - **Auto-rotate off by default**, **Aperture** camera app added, **LineageOS Updater removed** (no OTA server), **print service off** (`android.software.print` not declared, print apps not built; PR #20, kept in this kiosk fork only)
 > - `system_server` and Settings compiled with `speed` at build time, `pm.dexopt.install=speed`; `pstore.compress=none` on the kernel command line
 
 # ThinkSmart View: mainline LineageOS
