@@ -12,6 +12,7 @@ allowxperm vendor_thinksmart_fluence vendor_thinksmart_adsp_device:chr_file ioct
 allow vendor_thinksmart_fluence vendor_firmware_file:dir search;
 r_dir_file(vendor_thinksmart_fluence, vendor_thinksmart_fluence_file)
 set_prop(vendor_thinksmart_fluence, vendor_thinksmart_fluence_ready_prop)
+set_prop(vendor_init, vendor_thinksmart_fluence_enabled_prop)
 set_prop(vendor_init, vendor_thinksmart_fluence_ready_prop)
 get_prop(hal_audio_default, vendor_thinksmart_fluence_ready_prop)
 
