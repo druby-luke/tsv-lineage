@@ -63,10 +63,10 @@ index 73a4767..ccff12d 100644
  
    // Returns the currently configured display resolution as {width, height}.
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index 808cf32..6ab9904 100644
+index ef0a1fe..45a88a4 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
-@@ -1626,6 +1626,16 @@ bool HwcDisplay::ForcedScalingWithGpu() const {
+@@ -1631,6 +1631,16 @@ bool HwcDisplay::ForcedScalingWithGpu() const {
    return hwc_->GetResMan().ForcedScalingWithGpu();
  }
  
@@ -95,6 +95,3 @@ index 0071c1a..6b43088 100644
  
    bool UseColorPipeline() const override {
      return use_color_pipeline_;
--- 
-2.56.1
-
