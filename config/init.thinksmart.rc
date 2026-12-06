@@ -28,8 +28,6 @@ on early-init
     exec_start vendor.timekeep-initialize
 
 on init
-    # 2016 MHz is only for performance mode; boot and normal use stay at 1804.8 MHz.
-    write /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 1804800
     write /sys/block/zram0/comp_algorithm lz4
 
 on property:persist.sys.zram_enabled=1
@@ -59,15 +57,14 @@ on property:sys.boot_completed=1
 
 # Performance mode (ThinkSmart settings > Performance, quick settings tile). ThinkSmartSettings writes
 # persist.sys.tsv.perf_mode; its system_ext init.tsvsettings.rc mirrors it into vendor.tsv.perf_mode.
-# Off (default): schedutil, max 1804.8 MHz, the clock this speed bin ships with.
-# On: performance governor, max 2016 MHz, the fused CPR corner of this die (OPP enabled by our dts).
+# Off (default): schedutil. On: performance governor (cores stay at 1804.8 MHz, no ramp-up).
+# No overclock: a 2016 MHz OPP was tried (build54); cpufreq and the clock tree showed 2016 MHz but the
+# cycle counter stayed at 1.78 GHz while the CPR voltage rose, so it only cost power.
 # Switching back to schedutil recreates its tunables, so rate_limit_us is written again.
 on property:sys.boot_completed=1 && property:vendor.tsv.perf_mode=1
     write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor performance
-    write /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2016000
 
 on property:sys.boot_completed=1 && property:vendor.tsv.perf_mode=0
-    write /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 1804800
     write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor schedutil
     write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 5000
 
