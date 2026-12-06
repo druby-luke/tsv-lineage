@@ -1,4 +1,5 @@
-// ThinkSmart settings: button actions page, injected into Settings > System.
+// ThinkSmart settings: button actions and performance mode pages, injected into Settings > System,
+// plus a quick settings tile for performance mode.
 android_app {
     name: "ThinkSmartSettings",
     srcs: ["src/**/*.java"],
@@ -12,6 +13,7 @@ android_app {
     static_libs: [
         "androidx.preference_preference",
         "SettingsLibCollapsingToolbarBaseActivity",
+        "SettingsLibMainSwitchPreference",
         "SettingsLibSettingsTheme",
     ],
 }

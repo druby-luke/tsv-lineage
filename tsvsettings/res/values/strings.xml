@@ -7,6 +7,14 @@
     <string name="slider_title">Camera privacy slider</string>
     <string name="note_title">Note</string>
     <string name="note_summary">The mic-mute button always mutes the microphones in hardware as well, whatever you choose here.</string>
+    <string name="perf_title">Performance</string>
+    <string name="perf_summary">Faster CPU for a smoother dashboard, at a small cost in power and heat</string>
+    <string name="perf_switch_title">Performance mode</string>
+    <string name="perf_info_title">What it does</string>
+    <string name="perf_info_summary">Keeps the CPU at full speed instead of scaling it with the load, and allows 2016 MHz instead of 1804 MHz. Uses a little more power and gets a little warmer. Turn it off if the device becomes unstable.</string>
+    <string name="perf_tile_label">Performance</string>
+    <string name="perf_tile_on">On</string>
+    <string name="perf_tile_off">Off</string>
     <string-array name="action_entries">
         <item>Turn screen on / off</item>
         <item>Only turn screen on</item>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+    <com.android.settingslib.widget.MainSwitchPreference
+        android:key="perf_mode"
+        android:title="@string/perf_switch_title"
+        android:persistent="false" />
+    <Preference
+        android:key="perf_info"
+        android:title="@string/perf_info_title"
+        android:summary="@string/perf_info_summary"
+        android:selectable="false" />
+</PreferenceScreen>

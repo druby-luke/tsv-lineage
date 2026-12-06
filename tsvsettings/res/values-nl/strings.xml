@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="perf_title">Prestaties</string>
+    <string name="perf_summary">Snellere CPU voor een vloeiender dashboard, voor iets meer stroom en warmte</string>
+    <string name="perf_switch_title">Prestatiemodus</string>
+    <string name="perf_info_title">Wat het doet</string>
+    <string name="perf_info_summary">Houdt de CPU op volle snelheid in plaats van mee te schalen met de belasting, en staat 2016 MHz toe in plaats van 1804 MHz. Kost iets meer stroom en wordt iets warmer. Zet het uit als het apparaat instabiel wordt.</string>
+    <string name="perf_tile_label">Prestaties</string>
+    <string name="perf_tile_on">Aan</string>
+    <string name="perf_tile_off">Uit</string>
+</resources>
