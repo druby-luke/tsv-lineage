@@ -1,0 +1,608 @@
+From 891c4bc148da789c49ce91ed8430d1f78534aa82 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Sun, 6 Dec 2026 09:24:19 +0000
+Subject: [PATCH 22/23] freedreno/a5xx: support imported RGBA8 UBWC on Adreno
+ 506
+
+On MSM8953 with bank bit 14, validate and import the single-plane UBWC 1.0 layout used by Android gralloc. Program compression flags for sampling, sysmem draws, GMEM load/store and whole-image 2D copies. Leave internal compressed allocation disabled and retain the shader path for other copies.
+
+Drain compressed sysmem writes before clearing render-control enables. In GMEM, scope those enables to color restores before a linear depth or stencil restore reuses MRT0.
+
+Enable only with vendor.mesa.a506.ubwc=1. Add layout cases for native panel geometry, odd dimensions, and unsupported layouts.
+
+Assisted-by: LLM
+Base-commit: b69adc2adfbfe3eb985bd66cd06c61ca719ae9ae
+---
+ src/freedreno/fdl/fd5_layout.c                | 50 +++++++++++++
+ src/freedreno/fdl/fd5_layout_test.c           | 46 +++++++++++-
+ src/freedreno/fdl/freedreno_layout.h          |  2 +
+ .../drivers/freedreno/a5xx/fd5_blitter.c      | 55 +++++++++++++-
+ src/gallium/drivers/freedreno/a5xx/fd5_emit.h | 35 +++++----
+ src/gallium/drivers/freedreno/a5xx/fd5_gmem.c | 75 +++++++++++++++----
+ .../drivers/freedreno/a5xx/fd5_texture.c      |  7 ++
+ .../drivers/freedreno/freedreno_resource.c    | 10 ++-
+ .../drivers/freedreno/freedreno_screen.c      | 22 ++++++
+ .../drivers/freedreno/freedreno_screen.h      |  2 +
+ 10 files changed, 272 insertions(+), 32 deletions(-)
+
+diff --git a/src/freedreno/fdl/fd5_layout.c b/src/freedreno/fdl/fd5_layout.c
+index aaf4a1c..e2d2cc0 100644
+--- a/src/freedreno/fdl/fd5_layout.c
++++ b/src/freedreno/fdl/fd5_layout.c
+@@ -9,8 +9,58 @@
+ 
+ #include <stdio.h>
+ 
++#include "fd5_hw.h"
+ #include "freedreno_layout.h"
+ 
++bool
++fdl5_layout_ubwc_rgba8888(struct fdl_layout *layout,
++                       const struct fdl_image_params *params)
++{
++   if (params->format != PIPE_FORMAT_R8G8B8A8_UNORM ||
++       params->nr_samples != 1 || params->mip_levels != 1 ||
++       params->depth0 != 1 || params->array_size != 1 || params->is_3d ||
++       params->width0 == 0 || params->height0 == 0 ||
++       params->width0 > 16384 || params->height0 > 16384)
++      return false;
++
++   *layout = (struct fdl_layout) {
++      .ubwc = true,
++      .layer_first = true,
++      .tile_all = true,
++      .tile_mode = TILE5_3,
++      .cpp = 4,
++      .cpp_shift = 2,
++      .width0 = params->width0,
++      .height0 = params->height0,
++      .depth0 = 1,
++      .mip_levels = 1,
++      .nr_samples = 1,
++      .format = params->format,
++      .base_align = UBWC_PLANE_SIZE_ALIGNMENT,
++   };
++   fdl_set_pitchalign(layout, 8);
++
++   /* The DRM modifier starts with the flags plane. Each flag covers
++    * 16x4 RGBA pixels, with flags arranged in 64x16 macrotiles.
++    */
++   layout->ubwc_width0 = DIV_ROUND_UP(params->width0, 16);
++   uint32_t flags_pitch = fdl_ubwc_pitch(layout, 0);
++   uint32_t flags_rows = align(DIV_ROUND_UP(params->height0, 4), 16);
++   uint32_t flags_size = align(flags_pitch * flags_rows, UBWC_PLANE_SIZE_ALIGNMENT);
++   uint32_t color_size =
++      align(layout->pitch0 * align(params->height0, 16), UBWC_PLANE_SIZE_ALIGNMENT);
++
++   layout->ubwc_slices[0].size0 = flags_size;
++   layout->slices[0] = (struct fdl_slice) {
++      .offset = flags_size,
++      .size0 = color_size,
++   };
++   layout->ubwc_layer_size = flags_size;
++   layout->layer_size = color_size;
++   layout->size = flags_size + color_size;
++   return true;
++}
++
+ void
+ fdl5_layout_image(struct fdl_layout *layout, const struct fdl_image_params *params)
+ {
+diff --git a/src/freedreno/fdl/fd5_layout_test.c b/src/freedreno/fdl/fd5_layout_test.c
+index 7df3b4f..593748f 100644
+--- a/src/freedreno/fdl/fd5_layout_test.c
++++ b/src/freedreno/fdl/fd5_layout_test.c
+@@ -80,10 +80,54 @@ static const struct testcase testcases[] = {
+    },
+ };
+ 
++static bool
++test_ubwc_rgba8888(void)
++{
++   struct fdl_image_params params = {
++      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
++      .width0 = 800,
++      .height0 = 1280,
++      .depth0 = 1,
++      .mip_levels = 1,
++      .array_size = 1,
++      .nr_samples = 1,
++   };
++   struct fdl_layout layout;
++
++   if (!fdl5_layout_ubwc_rgba8888(&layout, &params) ||
++       !fdl_ubwc_enabled(&layout, 0) ||
++       fdl_pitch(&layout, 0) != 3328 ||
++       fdl_ubwc_pitch(&layout, 0) != 64 ||
++       fdl_ubwc_offset(&layout, 0, 0) != 0 ||
++       fdl_surface_offset(&layout, 0, 0) != 0x5000 ||
++       layout.size != 0x415000) {
++      fprintf(stderr, "UBWC RGBA8888 panel layout mismatch\n");
++      return false;
++   }
++
++   params.width0 = 1041;
++   params.height0 = 129;
++   if (!fdl5_layout_ubwc_rgba8888(&layout, &params) ||
++       fdl_pitch(&layout, 0) != 4352 ||
++       fdl_ubwc_pitch(&layout, 0) != 128 ||
++       fdl_surface_offset(&layout, 0, 0) != 0x2000 ||
++       layout.size != 0x9b000) {
++      fprintf(stderr, "UBWC RGBA8888 macrotile boundary layout mismatch\n");
++      return false;
++   }
++
++   params.nr_samples = 4;
++   if (fdl5_layout_ubwc_rgba8888(&layout, &params)) {
++      fprintf(stderr, "Unexpected UBWC RGBA8888 multisample support\n");
++      return false;
++   }
++   return true;
++}
++
+ int
+ main(int argc, char **argv)
+ {
+-   int ret = 0;
++   int ret = !test_ubwc_rgba8888();
+ 
+    struct fd_dev_id a540_dev_id = {
+       .gpu_id = 540,
+diff --git a/src/freedreno/fdl/freedreno_layout.h b/src/freedreno/fdl/freedreno_layout.h
+index d0e482d..498a38f 100644
+--- a/src/freedreno/fdl/freedreno_layout.h
++++ b/src/freedreno/fdl/freedreno_layout.h
+@@ -317,6 +317,8 @@ const char *fdl_tile_mode_desc(const struct fdl_layout *layout, int level);
+ void fdl_layout_buffer(struct fdl_layout *layout, uint32_t size);
+ 
+ void fdl5_layout_image(struct fdl_layout *layout, const struct fdl_image_params *params);
++bool fdl5_layout_ubwc_rgba8888(struct fdl_layout *layout,
++                             const struct fdl_image_params *params);
+ bool fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
+                        const struct fdl_image_params *params,
+                        const struct fdl_explicit_layout *explicit_layout);
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
+index e3fcfc2..240e539 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
+@@ -177,6 +177,29 @@ fd5_ifmt(enum a5xx_color_fmt fmt)
+    }
+ }
+ 
++static bool
++can_do_ubwc_blit(const struct pipe_blit_info *info)
++{
++   const struct pipe_resource *src = info->src.resource;
++   const struct pipe_resource *dst = info->dst.resource;
++   const struct pipe_box *sbox = &info->src.box;
++   const struct pipe_box *dbox = &info->dst.box;
++
++   /* Only a whole-image RGBA8 copy between linear and UBWC has a verified
++    * 2D path. Let the shader blitter handle other transfers.
++    */
++   return src->target == PIPE_TEXTURE_2D && dst->target == PIPE_TEXTURE_2D &&
++          info->src.format == PIPE_FORMAT_R8G8B8A8_UNORM &&
++          info->dst.format == info->src.format && src->format == info->src.format &&
++          dst->format == info->dst.format && !info->src.level && !info->dst.level &&
++          !sbox->x && !sbox->y && !sbox->z && !dbox->x && !dbox->y && !dbox->z &&
++          sbox->depth == 1 && dbox->depth == 1 &&
++          sbox->width == src->width0 && sbox->height == src->height0 &&
++          dbox->width == dst->width0 && dbox->height == dst->height0 &&
++          (fd_resource_tile_mode(info->src.resource, 0) == TILE5_LINEAR ||
++           fd_resource_tile_mode(info->dst.resource, 0) == TILE5_LINEAR);
++}
++
+ static bool
+ can_do_blit(const struct pipe_blit_info *info)
+ {
+@@ -239,6 +262,10 @@ can_do_blit(const struct pipe_blit_info *info)
+    if (info->mask != util_format_get_mask(info->dst.format))
+       return false;
+ 
++   if (fd_resource_ubwc_enabled(fd_resource(info->src.resource), info->src.level) ||
++       fd_resource_ubwc_enabled(fd_resource(info->dst.resource), info->dst.level))
++      return can_do_ubwc_blit(info);
++
+    return true;
+ }
+ 
+@@ -414,6 +441,21 @@ emit_blit_buffer(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
+    }
+ }
+ 
++static void
++emit_2d_flags(struct fd_ringbuffer *ring, struct fd_resource *rsc,
++              unsigned level, unsigned layer, unsigned reg)
++{
++   const bool ubwc = fd_resource_ubwc_enabled(rsc, level);
++   OUT_PKT4(ring, reg, 3);
++   if (ubwc)
++      OUT_RELOC(ring, rsc->bo, fd_resource_ubwc_offset(rsc, level, layer), 0, 0);
++   else {
++      OUT_RING(ring, 0);
++      OUT_RING(ring, 0);
++   }
++   OUT_RING(ring, ubwc ? A5XX_RB_2D_SRC_FLAGS_PITCH(fdl_ubwc_pitch(&rsc->layout, level)) : 0);
++}
++
+ static void
+ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
+ {
+@@ -430,6 +472,8 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
+ 
+    src = fd_resource(info->src.resource);
+    dst = fd_resource(info->dst.resource);
++   const bool src_ubwc = fd_resource_ubwc_enabled(src, info->src.level);
++   const bool dst_ubwc = fd_resource_ubwc_enabled(dst, info->dst.level);
+ 
+    sfmt = fd5_pipe2color(info->src.format);
+    dfmt = fd5_pipe2color(info->dst.format);
+@@ -488,6 +532,7 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
+       OUT_RING(ring, A5XX_RB_2D_SRC_INFO_COLOR_FORMAT(sfmt) |
+                         A5XX_RB_2D_SRC_INFO_TILE_MODE(stile) |
+                         A5XX_RB_2D_SRC_INFO_COLOR_SWAP(sswap) |
++                        COND(src_ubwc, A5XX_RB_2D_SRC_INFO_FLAGS) |
+                         COND(ssrgb, A5XX_RB_2D_SRC_INFO_SRGB));
+       OUT_RELOC(ring, src->bo, soff, 0, 0); /* RB_2D_SRC_LO/HI */
+       OUT_RING(ring, A5XX_RB_2D_SRC_SIZE_PITCH(spitch) |
+@@ -502,6 +547,7 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
+       OUT_RING(ring, A5XX_GRAS_2D_SRC_INFO_COLOR_FORMAT(sfmt) |
+                         A5XX_GRAS_2D_SRC_INFO_TILE_MODE(stile) |
+                         A5XX_GRAS_2D_SRC_INFO_COLOR_SWAP(sswap) |
++                        COND(src_ubwc, A5XX_RB_2D_SRC_INFO_FLAGS) |
+                         COND(ssrgb, A5XX_GRAS_2D_SRC_INFO_SRGB));
+ 
+       /*
+@@ -511,6 +557,7 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
+       OUT_RING(ring, A5XX_RB_2D_DST_INFO_COLOR_FORMAT(dfmt) |
+                         A5XX_RB_2D_DST_INFO_TILE_MODE(dtile) |
+                         A5XX_RB_2D_DST_INFO_COLOR_SWAP(dswap) |
++                        COND(dst_ubwc, A5XX_RB_2D_DST_INFO_FLAGS) |
+                         COND(dsrgb, A5XX_RB_2D_DST_INFO_SRGB));
+       OUT_RELOC(ring, dst->bo, doff, 0, 0); /* RB_2D_DST_LO/HI */
+       OUT_RING(ring, A5XX_RB_2D_DST_SIZE_PITCH(dpitch) |
+@@ -525,8 +572,14 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
+       OUT_RING(ring, A5XX_GRAS_2D_DST_INFO_COLOR_FORMAT(dfmt) |
+                         A5XX_GRAS_2D_DST_INFO_TILE_MODE(dtile) |
+                         A5XX_GRAS_2D_DST_INFO_COLOR_SWAP(dswap) |
++                        COND(dst_ubwc, A5XX_RB_2D_DST_INFO_FLAGS) |
+                         COND(dsrgb, A5XX_GRAS_2D_DST_INFO_SRGB));
+ 
++      if (src_ubwc || dst_ubwc) {
++         emit_2d_flags(ring, src, info->src.level, sbox->z + i, REG_A5XX_RB_2D_SRC_FLAGS);
++         emit_2d_flags(ring, dst, info->dst.level, dbox->z + i, REG_A5XX_RB_2D_DST_FLAGS);
++      }
++
+       OUT_PKT4(ring, REG_A5XX_TPL1_A2D_SRC_TEXTURE_INFO, 5);
+       OUT_RING(ring, A5XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_FORMAT(sfmt) |
+                         A5XX_TPL1_A2D_SRC_TEXTURE_INFO_TILE_MODE(stile) |
+@@ -559,7 +612,7 @@ emit_blit(struct fd_ringbuffer *ring, const struct pipe_blit_info *info)
+        * Blit command:
+        */
+       OUT_PKT7(ring, CP_BLIT, 5);
+-      OUT_RING(ring, CP_BLIT_0_OP(BLIT_OP_SCALE));
++      OUT_RING(ring, CP_BLIT_0_OP(src_ubwc ? BLIT_OP_COPY : BLIT_OP_SCALE));
+       OUT_RING(ring, CP_BLIT_1_SRC_X1(sx1) | CP_BLIT_1_SRC_Y1(sy1));
+       OUT_RING(ring, CP_BLIT_2_SRC_X2(sx2) | CP_BLIT_2_SRC_Y2(sy2));
+       OUT_RING(ring, CP_BLIT_3_DST_X1(dx1) | CP_BLIT_3_DST_Y1(dy1));
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.h b/src/gallium/drivers/freedreno/a5xx/fd5_emit.h
+index aa48e60..bf5d5aa 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.h
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.h
+@@ -17,6 +17,7 @@
+ #include "fd5_screen.h"
+ #include "freedreno_batch.h"
+ #include "freedreno_context.h"
++#include "freedreno_resource.h"
+ #include "ir3_gallium.h"
+ 
+ struct fd_ringbuffer;
+@@ -170,27 +171,35 @@ fd5_emit_blit(struct fd_batch *batch, struct fd_ringbuffer *ring)
+    emit_marker5(ring, 7);
+ }
+ 
++static inline uint32_t
++fd5_ubwc_mrt_flags(const struct pipe_framebuffer_state *pfb)
++{
++   uint32_t mask = 0;
++   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
++      const struct pipe_surface *surf = &pfb->cbufs[i];
++      if (surf->texture &&
++          fd_resource_ubwc_enabled(fd_resource(surf->texture), surf->level))
++         mask |= BIT(i);
++   }
++   return A5XX_RB_RENDER_CNTL_FLAG_MRTS(mask) | A5XX_RB_RENDER_CNTL_FLAG_MRTS2(mask);
++}
++
+ static inline void
+ fd5_emit_render_cntl(struct fd_context *ctx, bool blit, bool binning) assert_dt
+ {
+    struct fd_ringbuffer *ring =
+       binning ? ctx->batch->binning : ctx->batch->draw;
+ 
+-   /* TODO eventually this partially depends on the pfb state, ie.
+-    * which of the cbuf(s)/zsbuf has an UBWC flag buffer.. that part
+-    * we could probably cache and just regenerate if framebuffer
+-    * state is dirty (or something like that)..
+-    *
+-    * Other bits seem to depend on query state, like if samples-passed
+-    * query is active.
+-    */
+    bool samples_passed = (ctx->occlusion_queries_active > 0);
++   uint32_t value = COND(binning, A5XX_RB_RENDER_CNTL_BINNING_PASS) |
++                    COND(binning, A5XX_RB_RENDER_CNTL_DISABLE_COLOR_PIPE) |
++                    COND(samples_passed, A5XX_RB_RENDER_CNTL_SAMPLES_PASSED) |
++                    COND(!blit, 0x8);
+    OUT_PKT4(ring, REG_A5XX_RB_RENDER_CNTL, 1);
+-   OUT_RING(ring, 0x00000000 | /* RB_RENDER_CNTL */
+-                     COND(binning, A5XX_RB_RENDER_CNTL_BINNING_PASS) |
+-                     COND(binning, A5XX_RB_RENDER_CNTL_DISABLE_COLOR_PIPE) |
+-                     COND(samples_passed, A5XX_RB_RENDER_CNTL_SAMPLES_PASSED) |
+-                     COND(!blit, 0x8));
++   if (!binning && fd5_ubwc_mrt_flags(&ctx->batch->framebuffer))
++      OUT_RINGP(ring, value, &ctx->batch->rbrc_patches);
++   else
++      OUT_RING(ring, value);
+ 
+    OUT_PKT4(ring, REG_A5XX_GRAS_SC_CNTL, 1);
+    OUT_RING(ring, 0x00000008 | /* GRAS_SC_CNTL */
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+index d038a8e..ee15f56 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+@@ -24,6 +24,21 @@
+ #include "fd5_program.h"
+ #include "fd5_zsa.h"
+ 
++static void
++emit_ubwc_flags(struct fd_ringbuffer *ring, uint32_t reg,
++                struct fd_resource *rsc, unsigned level, unsigned layer)
++{
++   OUT_PKT4(ring, reg, 4);
++   if (rsc && fd_resource_ubwc_enabled(rsc, level)) {
++      OUT_RELOC(ring, rsc->bo, fd_resource_ubwc_offset(rsc, level, layer), 0, 0);
++      OUT_RING(ring, A5XX_RB_MRT_FLAG_BUFFER_PITCH(fdl_ubwc_pitch(&rsc->layout, level)));
++      OUT_RING(ring, A5XX_RB_MRT_FLAG_BUFFER_ARRAY_PITCH(rsc->layout.ubwc_layer_size));
++   } else {
++      for (unsigned i = 0; i < 4; i++)
++         OUT_RING(ring, 0);
++   }
++}
++
+ static void
+ emit_mrt(struct fd_ringbuffer *ring, unsigned nr_bufs,
+          struct pipe_surface *bufs, const struct fd_gmem_stateobj *gmem)
+@@ -101,14 +116,8 @@ emit_mrt(struct fd_ringbuffer *ring, unsigned nr_bufs,
+                         COND(uint, A5XX_SP_FS_MRT_REG_COLOR_UINT) |
+                         COND(srgb, A5XX_SP_FS_MRT_REG_COLOR_SRGB));
+ 
+-      /* when we support UBWC, these would be the system memory
+-       * addr/pitch/etc:
+-       */
+-      OUT_PKT4(ring, REG_A5XX_RB_MRT_FLAG_BUFFER(i), 4);
+-      OUT_RING(ring, 0x00000000); /* RB_MRT_FLAG_BUFFER[i].ADDR_LO */
+-      OUT_RING(ring, 0x00000000); /* RB_MRT_FLAG_BUFFER[i].ADDR_HI */
+-      OUT_RING(ring, A5XX_RB_MRT_FLAG_BUFFER_PITCH(0));
+-      OUT_RING(ring, A5XX_RB_MRT_FLAG_BUFFER_ARRAY_PITCH(0));
++      emit_ubwc_flags(ring, REG_A5XX_RB_MRT_FLAG_BUFFER(i), !gmem ? rsc : NULL,
++                      rsc ? bufs[i].level : 0, rsc ? bufs[i].first_layer : 0);
+    }
+ }
+ 
+@@ -274,6 +283,16 @@ patch_draws(struct fd_batch *batch, enum pc_di_vis_cull_mode vismode)
+    util_dynarray_clear(&batch->draw_patches);
+ }
+ 
++static void
++patch_render_cntl(struct fd_batch *batch, uint32_t flags)
++{
++   for (unsigned i = 0; i < fd_patch_num_elements(&batch->rbrc_patches); i++) {
++      struct fd_cs_patch *patch = fd_patch_element(&batch->rbrc_patches, i);
++      *patch->cs = patch->val | flags;
++   }
++   util_dynarray_clear(&batch->rbrc_patches);
++}
++
+ static void
+ update_vsc_pipe(struct fd_batch *batch) assert_dt
+ {
+@@ -407,6 +426,7 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
+ 
+    emit_zs(ring, &pfb->zsbuf, batch->gmem_state);
+    emit_mrt(ring, pfb->nr_cbufs, pfb->cbufs, batch->gmem_state);
++   patch_render_cntl(batch, 0);
+ 
+    /* Enable stream output for the first pass (likely the binning). */
+    OUT_PKT4(ring, REG_A5XX_VPC_SO_OVERRIDE, 1);
+@@ -566,6 +586,12 @@ fd5_emit_tile_mem2gmem(struct fd_batch *batch, const struct fd_tile *tile)
+    emit_msaa(ring, pfb->samples);
+ 
+    if (fd_gmem_needs_restore(batch, tile, FD_BUFFER_COLOR)) {
++      uint32_t flags = fd5_ubwc_mrt_flags(pfb);
++      if (flags) {
++         OUT_PKT4(ring, REG_A5XX_RB_RENDER_CNTL, 1);
++         OUT_RING(ring, flags);
++      }
++
+       unsigned i;
+       for (i = 0; i < pfb->nr_cbufs; i++) {
+          if (!pfb->cbufs[i].texture)
+@@ -575,6 +601,12 @@ fd5_emit_tile_mem2gmem(struct fd_batch *batch, const struct fd_tile *tile)
+          emit_mem2gmem_surf(batch, gmem->cbuf_base[i], &pfb->cbufs[i],
+                             BLIT_MRT0 + i);
+       }
++
++      /* Depth and stencil restore alias the linear source to MRT0. */
++      if (flags) {
++         OUT_PKT4(ring, REG_A5XX_RB_RENDER_CNTL, 1);
++         OUT_RING(ring, 0);
++      }
+    }
+ 
+    if (fd_gmem_needs_restore(batch, tile,
+@@ -630,17 +662,13 @@ emit_gmem2mem_surf(struct fd_batch *batch, uint32_t base,
+ 
+    assert(psurf->first_layer == psurf->last_layer);
+ 
+-   OUT_PKT4(ring, REG_A5XX_RB_BLIT_FLAG_DST, 4);
+-   OUT_RING(ring, 0x00000000); /* RB_BLIT_FLAG_DST_LO */
+-   OUT_RING(ring, 0x00000000); /* RB_BLIT_FLAG_DST_HI */
+-   OUT_RING(ring, 0x00000000); /* RB_BLIT_FLAG_DST_PITCH */
+-   OUT_RING(ring, 0x00000000); /* RB_BLIT_FLAG_DST_ARRAY_PITCH */
++   bool ubwc = fd_resource_ubwc_enabled(rsc, psurf->level);
++   emit_ubwc_flags(ring, REG_A5XX_RB_BLIT_FLAG_DST, rsc, psurf->level, psurf->first_layer);
+ 
+    tiled = fd_resource_tile_mode(psurf->texture, psurf->level);
+ 
+    OUT_PKT4(ring, REG_A5XX_RB_RESOLVE_CNTL_3, 5);
+-   OUT_RING(ring, 0x00000004 | /* XXX RB_RESOLVE_CNTL_3 */
+-                     COND(tiled, A5XX_RB_RESOLVE_CNTL_3_TILED));
++   OUT_RING(ring, ubwc ? 0xf : (0x4 | COND(tiled, A5XX_RB_RESOLVE_CNTL_3_TILED)));
+    OUT_RELOC(ring, rsc->bo, offset, 0, 0); /* RB_BLIT_DST_LO/HI */
+    OUT_RING(ring, A5XX_RB_BLIT_DST_PITCH(pitch));
+    OUT_RING(ring, A5XX_RB_BLIT_DST_ARRAY_PITCH(fd_resource_layer_stride(rsc, psurf->level)));
+@@ -759,13 +787,18 @@ fd5_emit_sysmem_prep(struct fd_batch *batch) assert_dt
+ 
+    patch_draws(batch, IGNORE_VISIBILITY);
+ 
++   /* System-memory rendering reads and writes the flags plane. GMEM keeps
++    * the original draw state and handles flags during load and store.
++    */
++   patch_render_cntl(batch, fd5_ubwc_mrt_flags(pfb));
++
+    emit_zs(ring, &pfb->zsbuf, NULL);
+    emit_mrt(ring, pfb->nr_cbufs, pfb->cbufs, NULL);
+    emit_msaa(ring, pfb->samples);
+ }
+ 
+ static void
+-fd5_emit_sysmem_fini(struct fd_batch *batch)
++fd5_emit_sysmem_fini(struct fd_batch *batch) assert_dt
+ {
+    struct fd_ringbuffer *ring = batch->gmem;
+ 
+@@ -776,6 +809,16 @@ fd5_emit_sysmem_fini(struct fd_batch *batch)
+ 
+    fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
+    fd5_event_write(batch, ring, PC_CCU_FLUSH_DEPTH_TS, true);
++
++   if (!batch->nondraw && fd5_ubwc_mrt_flags(&batch->framebuffer)) {
++      /* A later batch can use an MRT as an uncompressed blit source before
++       * executing any draw state. Drain the compressed writes before clearing
++       * the flag enables so that they cannot leak into that batch.
++       */
++      fd_wfi(batch, ring);
++      OUT_PKT4(ring, REG_A5XX_RB_RENDER_CNTL, 1);
++      OUT_RING(ring, 0);
++   }
+ }
+ 
+ void
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_texture.c b/src/gallium/drivers/freedreno/a5xx/fd5_texture.c
+index 1068858..f1baab2 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_texture.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_texture.c
+@@ -208,6 +208,13 @@ fd5_sampler_view_create(struct pipe_context *pctx, struct pipe_resource *prsc,
+       break;
+    }
+ 
++   if (fd_resource_ubwc_enabled(rsc, lvl)) {
++      /* A5xx derives the color-plane address from the flags-plane base. */
++      so->offset = fd_resource_ubwc_offset(rsc, lvl, 0);
++      so->texconst3 = A5XX_TEX_CONST_3_ARRAY_PITCH(rsc->layout.size) |
++                      A5XX_TEX_CONST_3_TILE_ALL | A5XX_TEX_CONST_3_FLAG;
++   }
++
+    return &so->base;
+ }
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index ee7b54e..0c6a940 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -1537,7 +1537,15 @@ fd_resource_from_handle(struct pipe_screen *pscreen,
+ 
+    rsc->internal_format = tmpl->format;
+ 
+-   if (tmpl->target == PIPE_BUFFER) {
++   if (screen->gpu_id == 506 && handle->modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
++      struct fdl_image_params params = fd_image_params(prsc, true, 0, 0);
++      if (!fd_screen_supports_a506_ubwc(screen) || prsc->target != PIPE_TEXTURE_2D ||
++          handle->type != WINSYS_HANDLE_TYPE_FD || handle->offset != 0 ||
++          !fdl5_layout_ubwc_rgba8888(&rsc->layout, &params) ||
++          rsc->layout.size >= (1u << 26) ||
++          rsc->layout.size > fd_bo_size(rsc->bo))
++         goto fail;
++   } else if (tmpl->target == PIPE_BUFFER) {
+       fdl_layout_buffer(&rsc->layout, tmpl->width0);
+    } else if (!screen->layout_resource_for_handle(rsc, handle)) {
+       if (FD_DBG(LAYOUT))
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index d182081..1c4c764 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -25,6 +25,9 @@
+ #include <errno.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#if DETECT_OS_ANDROID
++#include <sys/system_properties.h>
++#endif
+ #include "drm-uapi/drm_fourcc.h"
+ 
+ #include "freedreno_fence.h"
+@@ -788,12 +791,24 @@ fd_screen_bo_get_handle(struct pipe_screen *pscreen, struct fd_bo *bo,
+    }
+ }
+ 
++static bool a506_ubwc_enabled;
++
++bool
++fd_screen_supports_a506_ubwc(const struct fd_screen *screen)
++{
++   return a506_ubwc_enabled && screen->gpu_id == 506 &&
++          screen->highest_bank_bit == 14;
++}
++
+ static bool
+ is_format_supported(struct pipe_screen *pscreen,
+                     enum pipe_format format,
+                     uint64_t modifier)
+ {
+    struct fd_screen *screen = fd_screen(pscreen);
++   if (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED &&
++       format == PIPE_FORMAT_R8G8B8A8_UNORM && fd_screen_supports_a506_ubwc(screen))
++      return true;
+    if (screen->is_format_supported)
+       return screen->is_format_supported(pscreen, format, modifier);
+    return modifier == DRM_FORMAT_MOD_LINEAR;
+@@ -905,6 +920,13 @@ __debug_init(void)
+ {
+    fd_mesa_debug = debug_get_option_fd_mesa_debug();
+ 
++#if DETECT_OS_ANDROID
++   char property[PROP_VALUE_MAX];
++   a506_ubwc_enabled =
++      __system_property_get("vendor.mesa.a506.ubwc", property) == 1 &&
++      property[0] == '1';
++#endif
++
+    if (FD_DBG(NOBIN))
+       fd_binning_enabled = false;
+ }
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.h b/src/gallium/drivers/freedreno/freedreno_screen.h
+index e477019..4843ec8 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.h
++++ b/src/gallium/drivers/freedreno/freedreno_screen.h
+@@ -230,6 +230,8 @@ bool fd_screen_bo_get_handle(struct pipe_screen *pscreen, struct fd_bo *bo,
+ struct fd_bo *fd_screen_bo_from_handle(struct pipe_screen *pscreen,
+                                        struct winsys_handle *whandle);
+ 
++bool fd_screen_supports_a506_ubwc(const struct fd_screen *screen);
++
+ struct pipe_screen *fd_screen_create(int fd,
+                                      const struct pipe_screen_config *config,
+                                      struct renderonly *ro);
+-- 
+2.43.0
+
