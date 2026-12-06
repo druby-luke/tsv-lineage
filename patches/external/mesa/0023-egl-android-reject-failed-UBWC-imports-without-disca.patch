@@ -1,0 +1,59 @@
+From 436518a80e34530d6913680a1845181f5142e433 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Sun, 6 Dec 2026 09:24:20 +0000
+Subject: [PATCH 23/23] egl/android: reject failed UBWC imports without
+ discarding the modifier
+
+The buffer offset in a QCOM compressed handle points to compression metadata, not linear pixels. Never retry a failed UBWC native-buffer import without its modifier. Return EGL_BAD_PARAMETER when an Android native image cannot be imported.
+
+Assisted-by: LLM
+Base-commit: b69adc2adfbfe3eb985bd66cd06c61ca719ae9ae
+---
+ src/egl/drivers/dri2/platform_android.c | 18 ++++++++++--------
+ 1 file changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/src/egl/drivers/dri2/platform_android.c b/src/egl/drivers/dri2/platform_android.c
+index e689d45..9dc9552 100644
+--- a/src/egl/drivers/dri2/platform_android.c
++++ b/src/egl/drivers/dri2/platform_android.c
+@@ -94,12 +94,13 @@ droid_create_image_from_native_buffer(_EGLDisplay *disp,
+    img = droid_create_image_from_buffer_info(dri2_dpy, buf->width, buf->height,
+                                              &buf_info, &color_info, priv);
+ 
+-   if (!img) {
++   if (!img && buf_info.modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+       /* If dri driver is gallium virgl, real modifier info queried back from
+        * CrOS info (and potentially mapper metadata if integrated later) cannot
+        * get resolved and the buffer import will fail. Thus the fallback
+        * behavior is preserved so that the buffer can be imported without
+-       * modifier info as a last resort.
++       * modifier info as a last resort. For UBWC the first byte is metadata,
++       * not a pixel, so importing the same storage as linear is never valid.
+        */
+       buf_info.modifier = DRM_FORMAT_MOD_INVALID;
+       img = droid_create_image_from_buffer_info(
+@@ -728,14 +729,15 @@ dri2_create_image_android_native_buffer(_EGLDisplay *disp, _EGLContext *ctx,
+    struct dri_image *dri_image =
+       droid_create_image_from_native_buffer(disp, buf, buf);
+ 
+-   if (dri_image) {
+-#if ANDROID_API_LEVEL >= 26
+-      AHardwareBuffer_acquire(ANativeWindowBuffer_getHardwareBuffer(buf));
+-#endif
+-      return dri2_create_image_from_dri(disp, dri_image);
++   if (!dri_image) {
++      _eglError(EGL_BAD_PARAMETER, "eglCreateImageKHR: invalid Android buffer");
++      return NULL;
+    }
+ 
+-   return NULL;
++#if ANDROID_API_LEVEL >= 26
++   AHardwareBuffer_acquire(ANativeWindowBuffer_getHardwareBuffer(buf));
++#endif
++   return dri2_create_image_from_dri(disp, dri_image);
+ }
+ 
+ static _EGLImage *
+-- 
+2.43.0
+

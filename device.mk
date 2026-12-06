@@ -130,6 +130,10 @@ PRODUCT_VENDOR_PROPERTIES += \
 PRODUCT_VENDOR_PROPERTIES += \
     vendor.mesa.egl.max.samples=0
 
+# Keep minigbm allocation and Freedreno import of Adreno 506 UBWC in sync.
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.mesa.a506.ubwc=1
+
 PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.iio.accel.name=BMA253_Accelerometer \
     ro.vendor.iio.accel.vendor=Bosch \
