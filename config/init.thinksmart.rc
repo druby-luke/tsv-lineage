@@ -57,15 +57,16 @@ on post-fs-data
 on property:sys.boot_completed=1
     write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 5000
 
-# Performance mode (ThinkSmart settings > Performance, quick settings tile).
+# Performance mode (ThinkSmart settings > Performance, quick settings tile). ThinkSmartSettings writes
+# persist.sys.tsv.perf_mode; its system_ext init.tsvsettings.rc mirrors it into vendor.tsv.perf_mode.
 # Off (default): schedutil, max 1804.8 MHz, the clock this speed bin ships with.
 # On: performance governor, max 2016 MHz, the fused CPR corner of this die (OPP enabled by our dts).
 # Switching back to schedutil recreates its tunables, so rate_limit_us is written again.
-on property:sys.boot_completed=1 && property:persist.sys.tsv.perf_mode=1
+on property:sys.boot_completed=1 && property:vendor.tsv.perf_mode=1
     write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor performance
     write /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2016000
 
-on property:sys.boot_completed=1 && property:persist.sys.tsv.perf_mode=0
+on property:sys.boot_completed=1 && property:vendor.tsv.perf_mode=0
     write /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 1804800
     write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor schedutil
     write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 5000

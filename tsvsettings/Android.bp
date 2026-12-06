@@ -10,10 +10,18 @@ android_app {
     system_ext_specific: true,
     // No OTA server exists for this unofficial build; the updater only does failed checks.
     overrides: ["Updater"],
+    required: ["init.tsvsettings.rc"],
     static_libs: [
         "androidx.preference_preference",
         "SettingsLibCollapsingToolbarBaseActivity",
         "SettingsLibMainSwitchPreference",
         "SettingsLibSettingsTheme",
     ],
+}
+
+prebuilt_etc {
+    name: "init.tsvsettings.rc",
+    src: "init.tsvsettings.rc",
+    sub_dir: "init",
+    system_ext_specific: true,
 }

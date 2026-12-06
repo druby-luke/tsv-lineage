@@ -1,0 +1,4 @@
+# Hand the performance mode switch (written by ThinkSmartSettings) to vendor init: a vendor .rc file
+# may only trigger on vendor.* properties, so mirror the system property into one.
+on property:persist.sys.tsv.perf_mode=*
+    setprop vendor.tsv.perf_mode ${persist.sys.tsv.perf_mode}
