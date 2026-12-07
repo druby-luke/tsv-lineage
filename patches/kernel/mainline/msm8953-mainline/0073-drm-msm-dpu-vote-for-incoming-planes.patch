@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Sun, 6 Dec 2026 22:44:20 -0800
+Subject: [PATCH] drm/msm/dpu: calculate performance votes from incoming planes
+
+The CRTC atomic check uses the previous plane set and performance
+estimates, since the estimates are only calculated once the new plane
+state is programmed. A commit adding a more demanding composition can
+therefore start scanout with the previous bandwidth and clock votes.
+
+On MSM8953 the first frame with a downscaled wallpaper repeatedly
+underruns at 80 MHz. The next commit raises the interconnect vote and
+the clock to 160 MHz. Even a transition adding only unscaled planes
+keeps the old bandwidth on its first frame.
+
+Calculate each plane's bandwidth and clock requirements as its split
+SSPP rectangles are validated. Aggregate the visible planes attached
+to the incoming CRTC state so the existing pre-kickoff update can raise
+the votes for the first frame. The same scaled commit now completes the
+interconnect and clock updates before the flush without underrunning.
+
+Fixes: c33b7c0389e1 ("drm/msm/dpu: add support for clk and bw scaling for display")
+Origin: Local ThinkSmart View port
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c | 39 +++++++++-------------
+ drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c     | 25 ++++++--------
+ 2 files changed, 25 insertions(+), 39 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+index fea173e374648e35b085e51a99661151709d00bf..192108b48ac3214da3b0bc479a665170777e9ae1 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+@@ -54,23 +54,20 @@ u64 dpu_core_perf_adjusted_mode_clk(u64 mode_clk_rate,
+ /**
+  * _dpu_core_perf_calc_bw() - to calculate BW per crtc
+  * @perf_cfg: performance configuration
+- * @crtc: pointer to a crtc
++ * @state: incoming CRTC state
+  * Return: returns aggregated BW for all planes in crtc.
+  */
+ static u64 _dpu_core_perf_calc_bw(const struct dpu_perf_cfg *perf_cfg,
+-		struct drm_crtc *crtc)
++		const struct drm_crtc_state *state)
+ {
+ 	struct drm_plane *plane;
+-	struct dpu_plane_state *pstate;
++	const struct drm_plane_state *pstate;
+ 	u64 crtc_plane_bw = 0;
+ 	u32 bw_factor;
+ 
+-	drm_atomic_crtc_for_each_plane(plane, crtc) {
+-		pstate = to_dpu_plane_state(plane->state);
+-		if (!pstate)
+-			continue;
+-
+-		crtc_plane_bw += pstate->plane_fetch_bw;
++	drm_atomic_crtc_state_for_each_plane_state(plane, pstate, state) {
++		if (pstate->visible)
++			crtc_plane_bw += to_dpu_plane_state(pstate)->plane_fetch_bw;
+ 	}
+ 
+ 	bw_factor = perf_cfg->bw_inefficiency_factor;
+@@ -85,28 +82,22 @@ static u64 _dpu_core_perf_calc_bw(const struct dpu_perf_cfg *perf_cfg,
+ /**
+  * _dpu_core_perf_calc_clk() - to calculate clock per crtc
+  * @perf_cfg: performance configuration
+- * @crtc: pointer to a crtc
+- * @state: pointer to a crtc state
++ * @state: incoming CRTC state
+  * Return: returns max clk for all planes in crtc.
+  */
+ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
+-		struct drm_crtc *crtc, struct drm_crtc_state *state)
++		const struct drm_crtc_state *state)
+ {
+ 	struct drm_plane *plane;
+-	struct dpu_plane_state *pstate;
+-	struct drm_display_mode *mode;
++	const struct drm_plane_state *pstate;
++	const struct drm_display_mode *mode = &state->adjusted_mode;
+ 	u64 mode_clk;
+ 
+-	mode = &state->adjusted_mode;
+-
+ 	mode_clk = (u64)mode->vtotal * mode->hdisplay * drm_mode_vrefresh(mode);
+ 
+-	drm_atomic_crtc_for_each_plane(plane, crtc) {
+-		pstate = to_dpu_plane_state(plane->state);
+-		if (!pstate)
+-			continue;
+-
+-		mode_clk = max(pstate->plane_clk, mode_clk);
++	drm_atomic_crtc_state_for_each_plane_state(plane, pstate, state) {
++		if (pstate->visible)
++			mode_clk = max(to_dpu_plane_state(pstate)->plane_clk, mode_clk);
+ 	}
+ 
+ 	return dpu_core_perf_adjusted_mode_clk(mode_clk, perf_cfg);
+@@ -131,9 +122,9 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
+ 		return;
+ 	}
+ 
+-	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, crtc);
++	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, state);
+ 	perf->max_per_pipe_ib = perf_cfg->min_dram_ib;
+-	perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, crtc, state);
++	perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, state);
+ 	DRM_DEBUG_ATOMIC(
+ 		"crtc=%d clk_rate=%llu core_ib=%u core_ab=%u\n",
+ 			crtc->base.id, perf->core_clk_rate,
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index 7b92082d35a642dfa3c4bd0016700b31cd9e8e26..f8df8ee0814b794cbaa2eb7857092aedb09daa68 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -1056,11 +1056,15 @@ static int dpu_plane_atomic_check_sspp(struct drm_plane *plane,
+ 		drm_atomic_get_new_plane_state(state, plane);
+ 	struct dpu_plane *pdpu = to_dpu_plane(plane);
+ 	struct dpu_plane_state *pstate = to_dpu_plane_state(new_plane_state);
++	const struct drm_display_mode *mode = &crtc_state->adjusted_mode;
++	const struct msm_format *fmt = msm_framebuffer_format(new_plane_state->fb);
+ 
+ 	struct dpu_sw_pipe *pipe;
+ 	struct dpu_sw_pipe_cfg *pipe_cfg;
+ 	int ret = 0, i;
+ 
++	pstate->plane_fetch_bw = 0;
++	pstate->plane_clk = 0;
+ 	for (i = 0; i < PIPES_PER_PLANE; i++) {
+ 		pipe = &pstate->pipe[i];
+ 		pipe_cfg = &pstate->pipe_cfg[i];
+@@ -1068,10 +1072,14 @@ static int dpu_plane_atomic_check_sspp(struct drm_plane *plane,
+ 			continue;
+ 		DPU_DEBUG_PLANE(pdpu, "pipe %d is in use, validate it\n", i);
+ 		ret = dpu_plane_atomic_check_pipe(pdpu, pipe, pipe_cfg,
+-						  &crtc_state->adjusted_mode,
+-						  new_plane_state);
++						  mode, new_plane_state);
+ 		if (ret)
+ 			return ret;
++
++		pstate->plane_fetch_bw += _dpu_plane_calc_bw(pdpu->catalog, fmt,
++							    mode, pipe_cfg);
++		pstate->plane_clk = max(pstate->plane_clk,
++				       _dpu_plane_calc_clk(mode, pipe_cfg));
+ 	}
+ 
+ 	return 0;
+@@ -1570,19 +1578,6 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
+ 
+ 	if (pstate->needs_qos_remap)
+ 		pstate->needs_qos_remap = false;
+-
+-	pstate->plane_fetch_bw = 0;
+-	pstate->plane_clk = 0;
+-	for (i = 0; i < PIPES_PER_PLANE; i++) {
+-		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
+-			continue;
+-		pstate->plane_fetch_bw += _dpu_plane_calc_bw(pdpu->catalog, fmt,
+-							     &crtc->mode, &pstate->pipe_cfg[i]);
+-
+-		pstate->plane_clk = max(pstate->plane_clk,
+-					_dpu_plane_calc_clk(&crtc->mode,
+-							    &pstate->pipe_cfg[i]));
+-	}
+ }
+ 
+ static void _dpu_plane_atomic_disable(struct drm_plane *plane)

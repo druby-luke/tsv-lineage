@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Sun, 6 Dec 2026 22:45:00 -0800
+Subject: [PATCH] drm/msm/dpu: retain fractional vertical downscale bandwidth
+
+Calculating the vertical scale factor before multiplying the fetch
+rate truncates any fractional downscale. For example, 1746 source
+lines displayed in 1280 destination lines are charged at the 1:1
+rate, underestimating the wallpaper plane by about 143 MB/s.
+
+Multiply the unscaled byte rate by the source height before dividing
+and round up to whole bytes per second. Widen the initial multiplication
+as well. Preserve the existing 1:1 and upscale rules and prefill
+calculation.
+
+Fixes: c33b7c0389e1 ("drm/msm/dpu: add support for clk and bw scaling for display")
+Origin: Local ThinkSmart View port
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c | 15 +++++----------
+ 1 file changed, 5 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index f8df8ee0814b794cbaa2eb7857092aedb09daa68..ff1f9b66a1ac8fc658d3b7b18d29f04b744dd9fb 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -109,8 +109,8 @@ static struct dpu_kms *_dpu_plane_get_kms(struct drm_plane *plane)
+  * @fmt: Pointer to source buffer format
+  * @mode: Pointer to drm display mode
+  * @pipe_cfg: Pointer to pipe configuration
+- * Result: Updates calculated bandwidth in the plane state.
+- * BW Equation: src_w * src_h * bpp * fps * (v_total / v_dest)
++ * Return: required bandwidth in bytes per second.
++ * BW Equation: src_w * bpp * fps * v_total * max(1, src_h / dst_h)
+  * Prefill BW Equation: line src bytes * line_time
+  */
+ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
+@@ -119,11 +119,9 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
+ 	struct dpu_sw_pipe_cfg *pipe_cfg)
+ {
+ 	int src_width, src_height, dst_height, fps;
+-	u64 plane_pixel_rate, plane_bit_rate;
+ 	u64 plane_prefill_bw;
+ 	u64 plane_bw;
+ 	u32 hw_latency_lines;
+-	u64 scale_factor;
+ 	int vbp, vpw, vfp;
+ 
+ 	src_width = drm_rect_width(&pipe_cfg->src_rect);
+@@ -134,13 +132,10 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
+ 	vpw = mode->vsync_end - mode->vsync_start;
+ 	vfp = mode->vsync_start - mode->vdisplay;
+ 	hw_latency_lines =  catalog->perf->min_prefill_lines;
+-	scale_factor = src_height > dst_height ?
+-		mult_frac(src_height, 1, dst_height) : 1;
+ 
+-	plane_pixel_rate = src_width * mode->vtotal * fps;
+-	plane_bit_rate = plane_pixel_rate * fmt->bpp;
+-
+-	plane_bw = plane_bit_rate * scale_factor;
++	plane_bw = (u64)src_width * mode->vtotal * fps * fmt->bpp;
++	if (src_height > dst_height)
++		plane_bw = DIV_ROUND_UP_ULL(plane_bw * src_height, dst_height);
+ 
+ 	plane_prefill_bw = plane_bw * hw_latency_lines;
+ 
