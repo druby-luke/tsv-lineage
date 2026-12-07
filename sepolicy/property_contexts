@@ -1,2 +1,3 @@
 persist.vendor.thinksmart.fluence.enabled u:object_r:vendor_thinksmart_fluence_enabled_prop:s0 exact enum true false
+vendor.hwc.drm.msm8953_rgb_upscale u:object_r:vendor_hwc_drm_prop:s0 exact bool
 vendor.thinksmart.fluence.ready u:object_r:vendor_thinksmart_fluence_ready_prop:s0 exact bool
