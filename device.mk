@@ -134,6 +134,10 @@ PRODUCT_VENDOR_PROPERTIES += \
 PRODUCT_VENDOR_PROPERTIES += \
     vendor.mesa.a506.ubwc=1
 
+# Freedreno BO sub-allocation heaps on a5xx (Mesa 0027): fewer BOs per submit.
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.mesa.a5xx.bo_heap=1
+
 PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.iio.accel.name=BMA253_Accelerometer \
     ro.vendor.iio.accel.vendor=Bosch \
