@@ -4,10 +4,25 @@ on property:persist.sys.tsv.perf_mode=*
     setprop vendor.tsv.perf_mode ${persist.sys.tsv.perf_mode}
 
 # WebView software raster for heavy dashboards (ThinkSmartSettings > Performance). On userdebug builds every WebView
-# app reads its command line from this file at start (heavy dashboard +20-27 % fps, simple pages slightly slower).
+# app reads its command line from /data/local/tmp/webview-command-line at start (heavy dashboard +20-27 % fps,
+# simple pages slightly slower). init may not write there (neverallow init shell_data_file:dir write), so two
+# oneshot services in the shell domain (as the AOSP console service) write or remove the file.
+service tsv_wvflag_on /system/bin/sh -c "echo '_ --disable-gpu-rasterization' > /data/local/tmp/webview-command-line && chmod 0644 /data/local/tmp/webview-command-line"
+    user shell
+    group shell
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
+service tsv_wvflag_off /system/bin/sh -c "rm -f /data/local/tmp/webview-command-line"
+    user shell
+    group shell
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
 on property:persist.sys.tsv.webview_swraster=1
-    write /data/local/tmp/webview-command-line "_ --disable-gpu-rasterization"
-    chmod 0644 /data/local/tmp/webview-command-line
+    start tsv_wvflag_on
 
 on property:persist.sys.tsv.webview_swraster=0
-    rm /data/local/tmp/webview-command-line
+    start tsv_wvflag_off
