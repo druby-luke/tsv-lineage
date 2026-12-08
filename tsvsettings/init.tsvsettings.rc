@@ -2,3 +2,12 @@
 # may only trigger on vendor.* properties, so mirror the system property into one.
 on property:persist.sys.tsv.perf_mode=*
     setprop vendor.tsv.perf_mode ${persist.sys.tsv.perf_mode}
+
+# WebView software raster for heavy dashboards (ThinkSmartSettings > Performance). On userdebug builds every WebView
+# app reads its command line from this file at start (heavy dashboard +20-27 % fps, simple pages slightly slower).
+on property:persist.sys.tsv.webview_swraster=1
+    write /data/local/tmp/webview-command-line "_ --disable-gpu-rasterization"
+    chmod 0644 /data/local/tmp/webview-command-line
+
+on property:persist.sys.tsv.webview_swraster=0
+    rm /data/local/tmp/webview-command-line

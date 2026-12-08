@@ -8,4 +8,6 @@
     <string name="perf_tile_label">Prestaties</string>
     <string name="perf_tile_on">Aan</string>
     <string name="perf_tile_off">Uit</string>
+    <string name="swraster_title">Zware dashboards: webpagina\'s op de CPU tekenen</string>
+    <string name="swraster_summary">Laat WebView pagina\'s tekenen met meerdere CPU-kernen in plaats van één GPU-thread. Zware dashboards (veel kaarten, vervaging, schaduwen) halen ongeveer 20 % meer beelden; eenvoudige pagina\'s iets minder. Geldt voor alle webweergaven; herstart de dashboard-app na het wijzigen.</string>
 </resources>

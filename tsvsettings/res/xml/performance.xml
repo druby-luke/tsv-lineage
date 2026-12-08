@@ -9,4 +9,9 @@
         android:title="@string/perf_info_title"
         android:summary="@string/perf_info_summary"
         android:selectable="false" />
+    <SwitchPreferenceCompat
+        android:key="webview_swraster"
+        android:title="@string/swraster_title"
+        android:summary="@string/swraster_summary"
+        android:persistent="false" />
 </PreferenceScreen>

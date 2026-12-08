@@ -24,6 +24,9 @@ public class PerformanceActivity extends CollapsingToolbarBaseActivity {
         SystemProperties.set(PROP_PERF, on ? "1" : "0");
     }
 
+    /** WebView software raster (init writes or removes the WebView command-line file). */
+    static final String PROP_SWRASTER = "persist.sys.tsv.webview_swraster";
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -46,6 +49,14 @@ public class PerformanceActivity extends CollapsingToolbarBaseActivity {
                 set((Boolean) value);
                 return true;
             });
+            TwoStatePreference sr = findPreference("webview_swraster");
+            if (sr != null) {
+                sr.setChecked(SystemProperties.getBoolean(PROP_SWRASTER, false));
+                sr.setOnPreferenceChangeListener((p, value) -> {
+                    SystemProperties.set(PROP_SWRASTER, (Boolean) value ? "1" : "0");
+                    return true;
+                });
+            }
         }
 
         @Override

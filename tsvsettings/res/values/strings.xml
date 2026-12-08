@@ -27,4 +27,6 @@
         <item>sleep</item>
         <item>none</item>
     </string-array>
+    <string name="swraster_title">Heavy dashboards: draw web pages on the CPU</string>
+    <string name="swraster_summary">Lets WebView draw pages with several CPU cores instead of one GPU thread. Heavy dashboards (many cards, blur, shadows) get about 20 % more frames; simple pages get slightly fewer. Applies to all web views; restart the dashboard app after changing it.</string>
 </resources>
