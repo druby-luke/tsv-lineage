@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:00:00 +0100
+Subject: [PATCH] freedreno/drm: opt-in threaded submit for msm
+
+Mesa 8416bc1c dropped the async submit thread for msm because drm/sched
+made the submit ioctl non-blocking. On Adreno 506 / Cortex-A53 the ioctl
+itself still costs ~11 % of a GL thread's cycles, and it runs under
+dev->submit_lock, which all contexts of a process share. In a WebView app
+HWUI's RenderThread and WebView's GPU thread both submit, so each waits
+for the other's kernel submit (~8 % of wall time per thread in an
+off-CPU profile of a heavy dashboard).
+
+Enable the submit thread again, opt-in with
+vendor.mesa.msm.threaded_submit=1 (Android). Fence fds and CPU access to
+busy BOs wait for the thread, as before 8416bc1c.
+
+Assisted-by: LLM
+---
+--- a/src/freedreno/drm/msm/msm_device.c
++++ b/src/freedreno/drm/msm/msm_device.c
+@@ -12,6 +12,12 @@
+ 
+ #include "msm_priv.h"
+ 
++#include "util/detect_os.h"
++#include "util/u_queue.h"
++#if DETECT_OS_ANDROID
++#include <sys/system_properties.h>
++#endif
++
+ static void
+ msm_device_destroy(struct fd_device *dev)
+ {
+@@ -45,6 +51,23 @@
+    dev->funcs = &funcs;
+    dev->version = version->version_minor;
+ 
++#if DETECT_OS_ANDROID
++   /* Opt-in async submit thread (removed for msm upstream once drm/sched made
++    * the submit ioctl non-blocking). On slow in-order cores the ioctl itself is
++    * costly, and it runs under dev->submit_lock, which all contexts of the
++    * process share: with two GL threads (HWUI + WebView's GPU thread) one
++    * thread waits for the other's kernel submit. The thread moves the ioctl
++    * off the GL threads and out of the lock.
++    */
++   char prop[PROP_VALUE_MAX];
++   if (version->version_minor >= FD_VERSION_SOFTPIN &&
++       __system_property_get("vendor.mesa.msm.threaded_submit", prop) == 1 &&
++       prop[0] == '1') {
++      /* Short name: the thread's comm is "<process>:sq0". */
++      util_queue_init(&dev->submit_queue, "sq", 8, 1, 0, NULL);
++   }
++#endif
++
+    if (version->version_minor >= FD_VERSION_CACHED_COHERENT) {
+       struct drm_msm_gem_new new_req = {
+          .size = os_page_size,
+-- 
+2.47.0

@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 09:45:00 +0100
+Subject: [PATCH 25/25] gallium/hud: keep a copy of GALLIUM_HUD (lost on
+ Android)
+
+On Android os_get_option() falls back to system properties and returns
+one thread-local buffer for every lookup. __system_property_get() writes
+that buffer also when a property is unset (it clears it), so the next
+lookup overwrites the previous value. hud_create() reads GALLIUM_HUD and
+then GALLIUM_HUD_TOGGLE_SIGNAL, _VISIBLE, _OPACITY, _SCALE and _ROTATION
+before it uses the value, so it always sees "" and the HUD never starts
+(debug.mesa.gallium.hud has no effect). Copy the value first.
+
+Assisted-by: LLM
+---
+ src/gallium/auxiliary/hud/hud_context.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/gallium/auxiliary/hud/hud_context.c b/src/gallium/auxiliary/hud/hud_context.c
+--- a/src/gallium/auxiliary/hud/hud_context.c
++++ b/src/gallium/auxiliary/hud/hud_context.c
+@@ -1984,6 +1984,15 @@
+    }
+    const char *env = debug_get_option("GALLIUM_HUD",
+       emulate_libgl_show_fps ? "stdout,fps" : NULL);
++   /* The option lookups below may reuse the buffer the value lives in (on
++    * Android every lookup writes the same thread-local buffer, also for unset
++    * properties), so keep a copy.
++    */
++   char env_copy[1024];
++   if (env && strlen(env) < sizeof(env_copy)) {
++      strcpy(env_copy, env);
++      env = env_copy;
++   }
+ #if DETECT_OS_POSIX
+    unsigned signo = debug_get_num_option("GALLIUM_HUD_TOGGLE_SIGNAL", 0);
+    static bool sig_handled = false;
+-- 
+2.47.0
+
