@@ -1,41 +1,29 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Chris Paslawski <chris@paslawski.me>
 Date: Sun, 6 Dec 2026 23:38:00 -0800
-Subject: [PATCH] drm/msm/dpu: add opt-in QSEED2 RGB scaling on MSM8953
+Subject: [PATCH] drm/msm/dpu: support exact 2x RGB enlargement on MSM8953 VIG0
 
-MSM8953 has a QSEED2 scaler on VIG0 but no DPU programming path
-for it. Program both component groups with Q21 phase steps and
-bilinear upscale or PCMN downscale on each scaled axis. Set source
-image dimensions and pixel extension, and disable scaling again
-on bypass and solid fill.
-
-Limit scaled scanout to unclipped, unsplit, integral, untransformed
-packed 8-bit RGB, linear or UBWC. Leave YUV, other DPU revisions,
-and existing userspace composition policy unchanged. Keep the new
-capability behind a module option pending device qualification.
+Program the MSM8953 VIG0 QSEED2 bilinear scaler and both phase
+register groups. Allow intact full-buffer RGBX/RGBA, linear or UBWC,
+with axes at unity or exact 2x. Reject clipped, transformed and split
+scales in atomic validation. Disable scaling on unity and solid fill.
 
 Origin: Local ThinkSmart View port
 Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
 ---
- drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c |  80 +++++++++++++++++-
- drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c   | 129 ++++++++++++++++++++++++----
- 2 files changed, 193 insertions(+), 16 deletions(-)
 
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c
-index b5e50fc1916f6820360561fad96bcae284fac5ca..b235ecf41e6fdd4beddee51113aeac21d85b832a 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c
-@@ -2,7 +2,9 @@
+@@ -2,6 +2,7 @@
  /* Copyright (c) 2015-2018, The Linux Foundation. All rights reserved.
   */
  
 +#include <linux/bitfield.h>
  #include <linux/debugfs.h>
-+#include <linux/moduleparam.h>
  
  #include "dpu_hwio.h"
- #include "dpu_hw_catalog.h"
-@@ -19,6 +21,7 @@
+@@ -19,6 +20,7 @@
  
  /* SSPP registers */
  #define SSPP_SRC_SIZE                      0x00
@@ -43,7 +31,7 @@ index b5e50fc1916f6820360561fad96bcae284fac5ca..b235ecf41e6fdd4beddee51113aeac21
  #define SSPP_SRC_XY                        0x08
  #define SSPP_OUT_SIZE                      0x0c
  #define SSPP_OUT_XY                        0x10
-@@ -110,6 +113,16 @@
+@@ -110,6 +112,15 @@
  #define COMP1_2_INIT_PHASE_X               0x28
  #define COMP1_2_INIT_PHASE_Y               0x2C
  #define VIG_0_QSEED2_SHARP                 0x30
@@ -56,11 +44,10 @@ index b5e50fc1916f6820360561fad96bcae284fac5ca..b235ecf41e6fdd4beddee51113aeac21
 +#define QSEED2_FILTER_X_C3                 GENMASK(17, 16)
 +#define QSEED2_FILTER_Y_C3                 GENMASK(19, 18)
 +#define QSEED2_FILTER_BIL                  1
-+#define QSEED2_FILTER_PCMN                 2
  
  /* SSPP_TRAFFIC_SHAPER and _REC1 */
  #define SSPP_TRAFFIC_SHAPER_BPC_MAX        0xFF
-@@ -422,11 +435,62 @@ static void dpu_hw_sspp_setup_pe_config(struct dpu_hw_sspp *ctx,
+@@ -422,9 +433,56 @@
  
  	/* color 3 */
  	DPU_REG_WRITE(c, SSPP_SW_PIX_EXT_C3_LR, lr_pe[3]);
@@ -72,8 +59,8 @@ index b5e50fc1916f6820360561fad96bcae284fac5ca..b235ecf41e6fdd4beddee51113aeac21
 +		DPU_REG_WRITE(c, SSPP_SW_PIX_EXT_C3_TB, lr_pe[3]);
  	DPU_REG_WRITE(c, SSPP_SW_PIX_EXT_C3_REQ_PIXELS,
  			tot_req_pixels[3]);
- }
- 
++}
++
 +static void dpu_hw_sspp_setup_qseed2(struct dpu_hw_sspp *ctx,
 +				    struct dpu_hw_scaler3_cfg *cfg,
 +				    const struct msm_format *format)
@@ -81,7 +68,7 @@ index b5e50fc1916f6820360561fad96bcae284fac5ca..b235ecf41e6fdd4beddee51113aeac21
 +	const u32 base = ctx->cap->sblk->scaler_blk.base;
 +	const u32 src_w = cfg->src_width[DPU_SSPP_COMP_0];
 +	const u32 src_h = cfg->src_height[DPU_SSPP_COMP_0];
-+	u32 config = 0, filter;
++	u32 config = 0;
 +
 +	if (!cfg->enable || MSM_FORMAT_IS_YUV(format)) {
 +		DPU_REG_WRITE(&ctx->hw, base + SCALE_CONFIG, 0);
@@ -89,20 +76,16 @@ index b5e50fc1916f6820360561fad96bcae284fac5ca..b235ecf41e6fdd4beddee51113aeac21
 +	}
 +
 +	if (src_w != cfg->dst_width) {
-+		filter = src_w < cfg->dst_width ?
-+			 QSEED2_FILTER_BIL : QSEED2_FILTER_PCMN;
 +		config |= QSEED2_SCALE_X |
-+			  FIELD_PREP(QSEED2_FILTER_X_C0, filter) |
-+			  FIELD_PREP(QSEED2_FILTER_X_C12, filter) |
-+			  FIELD_PREP(QSEED2_FILTER_X_C3, filter);
++			  FIELD_PREP(QSEED2_FILTER_X_C0, QSEED2_FILTER_BIL) |
++			  FIELD_PREP(QSEED2_FILTER_X_C12, QSEED2_FILTER_BIL) |
++			  FIELD_PREP(QSEED2_FILTER_X_C3, QSEED2_FILTER_BIL);
 +	}
 +	if (src_h != cfg->dst_height) {
-+		filter = src_h < cfg->dst_height ?
-+			 QSEED2_FILTER_BIL : QSEED2_FILTER_PCMN;
 +		config |= QSEED2_SCALE_Y |
-+			  FIELD_PREP(QSEED2_FILTER_Y_C0, filter) |
-+			  FIELD_PREP(QSEED2_FILTER_Y_C12, filter) |
-+			  FIELD_PREP(QSEED2_FILTER_Y_C3, filter);
++			  FIELD_PREP(QSEED2_FILTER_Y_C0, QSEED2_FILTER_BIL) |
++			  FIELD_PREP(QSEED2_FILTER_Y_C12, QSEED2_FILTER_BIL) |
++			  FIELD_PREP(QSEED2_FILTER_Y_C3, QSEED2_FILTER_BIL);
 +	}
 +
 +	/* Packed RGB still uses both phase register pairs on VIG. */
@@ -119,40 +102,27 @@ index b5e50fc1916f6820360561fad96bcae284fac5ca..b235ecf41e6fdd4beddee51113aeac21
 +	DPU_REG_WRITE(&ctx->hw, base + COMP1_2_PHASE_STEP_Y,
 +		      cfg->phase_step_y[DPU_SSPP_COMP_1_2]);
 +	DPU_REG_WRITE(&ctx->hw, base + SCALE_CONFIG, config);
-+}
-+
+ }
+ 
  void dpu_hw_sspp_setup_scaler3(struct dpu_hw_sspp *ctx,
- 		struct dpu_hw_scaler3_cfg *scaler3_cfg,
- 		const struct msm_format *format)
-@@ -479,6 +543,12 @@ static void dpu_hw_sspp_setup_sourceaddress(struct dpu_sw_pipe *pipe,
+@@ -478,6 +536,12 @@
+ 
  	if (!ctx)
  		return;
- 
++
 +	if (ctx->ops.setup_scaler == dpu_hw_sspp_setup_qseed2) {
 +		DPU_REG_WRITE(&ctx->hw, SSPP_SRC_IMG_SIZE,
 +			      (layout->height << 16) | layout->width);
 +		DPU_REG_WRITE(&ctx->hw, SSPP_DECIMATION_CONFIG, 0);
 +	}
-+
+ 
  	if (pipe->multirect_index == DPU_SSPP_RECT_SOLO) {
  		for (i = 0; i < ARRAY_SIZE(layout->plane_addr); i++)
- 			DPU_REG_WRITE(&ctx->hw, SSPP_SRC0_ADDR + i * 0x4,
-@@ -628,6 +698,10 @@ static bool dpu_hw_sspp_setup_clk_force_ctrl(struct dpu_hw_sspp *ctx, bool enabl
- 	return dpu_hw_clk_force_ctrl(&ctx->hw, &sspp_clk_ctrl, enable);
- }
- 
-+static bool msm8953_qseed2;
-+module_param_named(dpu_msm8953_qseed2_rgb, msm8953_qseed2, bool, 0400);
-+MODULE_PARM_DESC(dpu_msm8953_qseed2_rgb, "Enable packed RGB scaling on MSM8953 VIG0");
-+
- static void _setup_layer_ops(struct dpu_hw_sspp *c,
- 		unsigned long features, const struct dpu_mdss_version *mdss_rev)
- {
-@@ -652,6 +726,10 @@ static void _setup_layer_ops(struct dpu_hw_sspp *c,
+@@ -652,6 +716,10 @@
  
  	if (test_bit(DPU_SSPP_SCALER_QSEED3_COMPATIBLE, &features))
  		c->ops.setup_scaler = dpu_hw_sspp_setup_scaler3;
-+	else if (msm8953_qseed2 && c->cap->id == SSPP_VIG0 &&
++	else if (c->cap->id == SSPP_VIG0 &&
 +		 mdss_rev->core_major_ver == 1 && mdss_rev->core_minor_ver == 16 &&
 +		 test_bit(DPU_SSPP_SCALER_QSEED2, &features))
 +		c->ops.setup_scaler = dpu_hw_sspp_setup_qseed2;
@@ -160,7 +130,6 @@ index b5e50fc1916f6820360561fad96bcae284fac5ca..b235ecf41e6fdd4beddee51113aeac21
  	if (test_bit(DPU_SSPP_CDP, &features))
  		c->ops.setup_cdp = dpu_hw_sspp_setup_cdp;
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
-index ff1f9b66a1ac8fc658d3b7b18d29f04b744dd9fb..7d83f733df98d7403f8b7a59d073f772096b0758 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
 @@ -9,6 +9,7 @@
@@ -171,10 +140,12 @@ index ff1f9b66a1ac8fc658d3b7b18d29f04b744dd9fb..7d83f733df98d7403f8b7a59d073f772
  
  #include <drm/drm_atomic.h>
  #include <drm/drm_atomic_uapi.h>
-@@ -520,6 +521,70 @@ static const struct dpu_csc_cfg *_dpu_plane_get_csc(struct dpu_sw_pipe *pipe,
- 	return csc_ptr;
- }
+@@ -518,6 +519,58 @@
+ 		csc_ptr = &dpu_csc_YUV2RGB_601L;
  
+ 	return csc_ptr;
++}
++
 +static bool dpu_pipe_has_qseed2(const struct dpu_hw_sspp *hw)
 +{
 +	return hw->ops.setup_scaler &&
@@ -193,14 +164,10 @@ index ff1f9b66a1ac8fc658d3b7b18d29f04b744dd9fb..7d83f733df98d7403f8b7a59d073f772
 +	if (src == dst)
 +		return 0;
 +
-+	/* Bilinear needs the following sample; PCMN covers the final interval. */
-+	end = (s64)(dst - 1) * step - (s64)(src - 1) * PHASE_STEP_UNIT_SCALE;
-+	end += src < dst ? BIT(PHASE_RESIDUAL) : step;
-+
-+	if (end < 0)
-+		return -(int)((-end) >> PHASE_STEP_SHIFT);
-+
-+	return DIV_ROUND_UP_ULL(end, PHASE_STEP_UNIT_SCALE);
++	/* Bilinear needs the sample after the final source coordinate. */
++	end = (s64)(dst - 1) * step -
++	      (s64)(src - 1) * PHASE_STEP_UNIT_SCALE + BIT(PHASE_RESIDUAL);
++	return DIV_ROUND_UP_ULL(max_t(s64, end, 0), PHASE_STEP_UNIT_SCALE);
 +}
 +
 +static void dpu_plane_setup_qseed2(struct dpu_hw_scaler3_cfg *cfg,
@@ -212,12 +179,6 @@ index ff1f9b66a1ac8fc658d3b7b18d29f04b744dd9fb..7d83f733df98d7403f8b7a59d073f772
 +	int right = dpu_qseed2_end_extension(src_w, dst_w, step_x);
 +	int bottom = dpu_qseed2_end_extension(src_h, dst_h, step_y);
 +	int i;
-+
-+	/* For a one-line shrink, a truncated phase can leave one row unused. */
-+	if (src_h == dst_h + 1 &&
-+	    (u64)(dst_h + 1) * (step_y - PHASE_STEP_UNIT_SCALE) <
-+	    PHASE_STEP_UNIT_SCALE)
-+		bottom--;
 +
 +	cfg->enable = src_w != dst_w || src_h != dst_h;
 +	cfg->dst_width = dst_w;
@@ -232,17 +193,13 @@ index ff1f9b66a1ac8fc658d3b7b18d29f04b744dd9fb..7d83f733df98d7403f8b7a59d073f772
 +		ext->roi_h[i] = src_h;
 +		ext->num_ext_pxls_right[i] = right;
 +		ext->num_ext_pxls_btm[i] = bottom;
-+		ext->right_rpt[i] = max(right, 0);
-+		ext->right_ftch[i] = min(right, 0);
-+		ext->btm_rpt[i] = max(bottom, 0);
-+		ext->btm_ftch[i] = min(bottom, 0);
++		ext->right_rpt[i] = right;
++		ext->btm_rpt[i] = bottom;
 +	}
-+}
-+
+ }
+ 
  static void _dpu_plane_setup_scaler(struct dpu_sw_pipe *pipe,
- 		const struct msm_format *fmt, bool color_fill,
- 		struct dpu_sw_pipe_cfg *pipe_cfg)
-@@ -536,20 +601,21 @@ static void _dpu_plane_setup_scaler(struct dpu_sw_pipe *pipe,
+@@ -536,21 +589,22 @@
  	memset(&scaler3_cfg, 0, sizeof(scaler3_cfg));
  	memset(&pixel_ext, 0, sizeof(pixel_ext));
  
@@ -256,10 +213,6 @@ index ff1f9b66a1ac8fc658d3b7b18d29f04b744dd9fb..7d83f733df98d7403f8b7a59d073f772
 -			&scaler3_cfg, fmt,
 -			info->hsub, info->vsub,
 -			pipe_cfg->rotation);
--
--	/* configure pixel extension based on scalar config */
--	_dpu_plane_setup_pixel_ext(&scaler3_cfg, &pixel_ext,
--			src_width, src_height, info->hsub, info->vsub);
 +	if (dpu_pipe_has_qseed2(pipe_hw) &&
 +	    (color_fill || !MSM_FORMAT_IS_YUV(fmt))) {
 +		dpu_plane_setup_qseed2(&scaler3_cfg, &pixel_ext,
@@ -276,9 +229,14 @@ index ff1f9b66a1ac8fc658d3b7b18d29f04b744dd9fb..7d83f733df98d7403f8b7a59d073f772
 +					   info->hsub, info->vsub);
 +	}
  
+-	/* configure pixel extension based on scalar config */
+-	_dpu_plane_setup_pixel_ext(&scaler3_cfg, &pixel_ext,
+-			src_width, src_height, info->hsub, info->vsub);
+-
  	if (pipe_hw->ops.setup_pe)
  		pipe_hw->ops.setup_pe(pipe_hw,
-@@ -573,7 +639,7 @@ static void _dpu_plane_color_fill_pipe(struct dpu_plane_state *pstate,
+ 				&pixel_ext);
+@@ -573,7 +627,7 @@
  				       u32 fill_color,
  				       const struct msm_format *fmt)
  {
@@ -287,10 +245,17 @@ index ff1f9b66a1ac8fc658d3b7b18d29f04b744dd9fb..7d83f733df98d7403f8b7a59d073f772
  
  	/* update sspp */
  	if (!pipe->sspp->ops.setup_solidfill)
-@@ -715,6 +781,28 @@ static int dpu_plane_check_inline_rotation(struct dpu_plane *pdpu,
- 	return 0;
- }
+@@ -713,6 +767,36 @@
+ 		return -EINVAL;
  
+ 	return 0;
++}
++
++static bool dpu_qseed2_can_scale_axis(u32 src, u32 dst)
++{
++	return src == dst || dst == 2 * src;
++}
++
 +static bool dpu_qseed2_can_scale(const struct dpu_sw_pipe_cfg *cfg,
 +			       const struct drm_plane_state *state,
 +			       const struct msm_format *fmt)
@@ -298,28 +263,30 @@ index ff1f9b66a1ac8fc658d3b7b18d29f04b744dd9fb..7d83f733df98d7403f8b7a59d073f772
 +	struct drm_rect src = drm_plane_state_src(state);
 +	struct drm_rect dst = drm_plane_state_dest(state);
 +	struct drm_rect src_pixels;
++	u32 width = state->fb->width, height = state->fb->height;
 +
-+	if (MSM_FORMAT_IS_YUV(fmt) || MSM_FORMAT_IS_DX(fmt) || fmt->bpp != 4 ||
-+	    fmt->fetch_type != MDP_PLANE_INTERLEAVED ||
-+	    fmt->bpc_r_cr != BPC8 || fmt->bpc_g_y != BPC8 || fmt->bpc_b_cb != BPC8 ||
++	if ((fmt->pixel_format != DRM_FORMAT_ABGR8888 &&
++	     fmt->pixel_format != DRM_FORMAT_XBGR8888) ||
 +	    (!MSM_FORMAT_IS_LINEAR(fmt) && !MSM_FORMAT_IS_UBWC(fmt)) ||
 +	    state->rotation != DRM_MODE_ROTATE_0 ||
-+	    ((src.x1 | src.y1 | src.x2 | src.y2) & 0xffff))
++	    src.x1 || src.y1 ||
++	    src.x2 != (u64)width << 16 || src.y2 != (u64)height << 16)
 +		return false;
 +
 +	/* Clipping and splitting need their own starting phases. */
 +	drm_rect_fp_to_int(&src_pixels, &src);
 +	return drm_rect_equals(&cfg->src_rect, &src_pixels) &&
-+	       drm_rect_equals(&cfg->dst_rect, &dst);
-+}
-+
++	       drm_rect_equals(&cfg->dst_rect, &dst) &&
++	       dpu_qseed2_can_scale_axis(width, drm_rect_width(&dst)) &&
++	       dpu_qseed2_can_scale_axis(height, drm_rect_height(&dst));
+ }
+ 
  static int dpu_plane_atomic_check_pipe(struct dpu_plane *pdpu,
- 		struct dpu_sw_pipe *pipe,
- 		struct dpu_sw_pipe_cfg *pipe_cfg,
-@@ -745,6 +833,17 @@ static int dpu_plane_atomic_check_pipe(struct dpu_plane *pdpu,
+@@ -744,6 +828,17 @@
+ 		return -ERANGE;
  
  	fmt = msm_framebuffer_format(new_plane_state->fb);
- 
++
 +	if (dpu_pipe_has_qseed2(pipe->sspp) &&
 +	    (new_plane_state->src_w != (u64)new_plane_state->crtc_w << 16 ||
 +	     new_plane_state->src_h != (u64)new_plane_state->crtc_h << 16 ||
@@ -330,7 +297,6 @@ index ff1f9b66a1ac8fc658d3b7b18d29f04b744dd9fb..7d83f733df98d7403f8b7a59d073f772
 +		DPU_DEBUG_PLANE(pdpu, "QSEED2 cannot scale this source or geometry\n");
 +		return -ERANGE;
 +	}
-+
+ 
  	supported_rotations = DRM_MODE_REFLECT_MASK | DRM_MODE_ROTATE_0;
  
- 	if (pipe_hw_caps->features & BIT(DPU_SSPP_INLINE_ROTATION))

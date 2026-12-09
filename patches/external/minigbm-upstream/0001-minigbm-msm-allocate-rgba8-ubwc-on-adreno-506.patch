@@ -1,19 +1,19 @@
 From b66c09eee14e5813314e59edc692a97fc5f5221f Mon Sep 17 00:00:00 2001
 From: Chris Paslawski <chris@paslawski.me>
 Date: Sun, 6 Dec 2026 09:24:20 +0000
-Subject: [PATCH 1/1] minigbm/msm: Allocate UBWC for qualified ThinkSmart RGBA8
- buffers
+Subject: [PATCH] minigbm/msm: allocate RGBA8 UBWC on Adreno 506
 
-Require Adreno 506 with bank bit 14 and the same vendor.mesa.a506.ubwc property as Freedreno. Only compress RGBA8 GPU render/sample buffers, optionally with scanout. Exclude CPU access and other extra usage flags; keep usage-less explicit requests linear or reject them if linear is unavailable.
+Require kernel-reported Adreno 506 UBWC 1.0 settings, matching Freedreno.
+The Android pre-A6xx UBWC quirk still applies outside this allocation path.
+Only compress RGBA8 GPU render/sample buffers, optionally with scanout.
+Exclude CPU access and other extra usage flags; keep usage-less explicit
+requests linear or reject them if linear is unavailable.
 
 Assisted-by: LLM
 Base-commit: 0111c9e1033106dc85899eea1076e4579200d75b
 ---
- msm.c | 91 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 87 insertions(+), 4 deletions(-)
 
 diff --git a/msm.c b/msm.c
-index 32168eb..49593e6 100644
 --- a/msm.c
 +++ b/msm.c
 @@ -13,6 +13,7 @@
@@ -30,48 +30,55 @@ index 32168eb..49593e6 100644
  
 +struct msm_driver {
 +	bool is_a506;
-+	bool allow_thinksmart_ubwc;
++	bool supports_a506_ubwc;
 +};
 +
  static const uint32_t render_target_formats[] = { DRM_FORMAT_ABGR8888,	   DRM_FORMAT_ARGB8888,
  						  DRM_FORMAT_RGB565,	   DRM_FORMAT_XBGR8888,
  						  DRM_FORMAT_XRGB8888,	   DRM_FORMAT_ABGR2101010,
-@@ -234,8 +240,67 @@ static bool should_avoid_ubwc(void)
+@@ -232,10 +238,71 @@
+ 	}
+ #endif
  	return false;
- }
- 
-+static bool msm_is_a506(struct driver *drv)
++}
++
++static bool msm_param_is(struct driver *drv, uint32_t param_id, uint64_t value)
 +{
 +	struct drm_msm_param param = {
 +		.pipe = MSM_PIPE_3D0,
-+		.param = MSM_PARAM_GPU_ID,
++		.param = param_id,
 +	};
-+	return !drmIoctl(drv->fd, DRM_IOCTL_MSM_GET_PARAM, &param) && param.value == 506;
++	return !drmIoctl(drv->fd, DRM_IOCTL_MSM_GET_PARAM, &param) && param.value == value;
 +}
 +
 +#ifdef __ANDROID__
 +#ifndef MSM_PARAM_HIGHEST_BANK_BIT
 +#define MSM_PARAM_HIGHEST_BANK_BIT 0x10
 +#endif
-+
-+static bool msm_has_thinksmart_ubwc_layout(struct driver *drv)
-+{
-+	struct drm_msm_param param = {
-+		.pipe = MSM_PIPE_3D0,
-+		.param = MSM_PARAM_HIGHEST_BANK_BIT,
-+	};
-+	return !drmIoctl(drv->fd, DRM_IOCTL_MSM_GET_PARAM, &param) && param.value == 14;
-+}
++#ifndef MSM_PARAM_UBWC_SWIZZLE
++#define MSM_PARAM_UBWC_SWIZZLE 0x12
++#endif
++#ifndef MSM_PARAM_MACROTILE_MODE
++#define MSM_PARAM_MACROTILE_MODE 0x13
 +#endif
 +
-+static bool msm_thinksmart_ubwc_supported(const struct bo *bo)
++static bool msm_has_a506_ubwc_layout(struct driver *drv)
++{
++	/* Match Freedreno's UBWC 1.0 layout: all swizzles, four-channel macrotiles. */
++	return msm_param_is(drv, MSM_PARAM_HIGHEST_BANK_BIT, 14) &&
++	       msm_param_is(drv, MSM_PARAM_UBWC_SWIZZLE, 0x7) &&
++	       msm_param_is(drv, MSM_PARAM_MACROTILE_MODE, 0);
+ }
++#endif
+ 
++static bool msm_can_allocate_a506_ubwc(const struct bo *bo)
 +{
 +	static const uint64_t gpu_flags = BO_USE_RENDERING | BO_USE_TEXTURE;
 +	const struct msm_driver *msm = bo->drv->priv;
 +	const uint64_t usage = bo->meta.use_flags;
 +	const uint32_t width = bo->meta.width, height = bo->meta.height;
 +
-+	if (!msm->allow_thinksmart_ubwc || bo->meta.format != DRM_FORMAT_ABGR8888 ||
++	if (!msm->supports_a506_ubwc || bo->meta.format != DRM_FORMAT_ABGR8888 ||
 +	    (usage & gpu_flags) != gpu_flags || (usage & ~(gpu_flags | BO_USE_SCANOUT)) ||
 +	    !width || !height || width > 16384 || height > 16384)
 +		return false;
@@ -89,22 +96,19 @@ index 32168eb..49593e6 100644
 +		return -ENOMEM;
 +	drv->priv = msm;
 +
-+	msm->is_a506 = msm_is_a506(drv);
++	msm->is_a506 = msm_param_is(drv, MSM_PARAM_GPU_ID, 506);
 +#ifdef __ANDROID__
-+	const char *product = drv_get_os_option("ro.product.device");
-+	msm->allow_thinksmart_ubwc = drv->compression && msm->is_a506 && product &&
-+				    !strcmp(product, "thinksmart");
-+	if (msm->allow_thinksmart_ubwc) {
-+		const char *enabled = drv_get_os_option("vendor.mesa.a506.ubwc");
-+		msm->allow_thinksmart_ubwc = enabled && !strcmp(enabled, "1") &&
-+					    msm_has_thinksmart_ubwc_layout(drv);
-+	}
++	/* The Android MSM quirk disables the generic pre-A6xx UBWC path.
++	 * Keep that policy for everything outside this qualified allocation path.
++	 */
++	msm->supports_a506_ubwc =
++	    drv->compression && msm->is_a506 && msm_has_a506_ubwc_layout(drv);
 +#endif
 +
  	struct format_metadata metadata;
  	uint64_t render_use_flags = BO_USE_RENDER_MASK | BO_USE_SCANOUT;
  	uint64_t texture_use_flags = BO_USE_TEXTURE_MASK | BO_USE_HW_VIDEO_DECODER;
-@@ -288,7 +353,7 @@ static int msm_init(struct driver *drv)
+@@ -288,7 +355,7 @@
  
  	drv_modify_linear_combinations(drv);
  
@@ -113,7 +117,7 @@ index 32168eb..49593e6 100644
  		return 0;
  
  	metadata.tiling = MSM_UBWC_TILING;
-@@ -310,6 +375,11 @@ static int msm_init(struct driver *drv)
+@@ -310,6 +377,11 @@
  	return 0;
  }
  
@@ -125,7 +129,7 @@ index 32168eb..49593e6 100644
  static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t height,
  				      uint32_t format, const uint64_t modifier)
  {
-@@ -337,11 +407,22 @@ static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t he
+@@ -337,11 +409,22 @@
  static int msm_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint32_t height,
  					uint32_t format, const uint64_t *modifiers, uint32_t count)
  {
@@ -149,7 +153,7 @@ index 32168eb..49593e6 100644
  	uint64_t modifier =
  	    drv_pick_modifier(modifiers, count, modifier_order, ARRAY_SIZE(modifier_order));
  
-@@ -351,7 +432,6 @@ static int msm_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint32_t
+@@ -351,7 +434,6 @@
  	return msm_bo_create_for_modifier(bo, width, height, format, modifier);
  }
  
@@ -157,18 +161,18 @@ index 32168eb..49593e6 100644
  static int msm_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
  			 uint64_t flags)
  {
-@@ -362,7 +442,9 @@ static int msm_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_
+@@ -362,7 +444,9 @@
  		return -EINVAL;
  	}
  
 -	return msm_bo_create_for_modifier(bo, width, height, format, combo->metadata.modifier);
-+	uint64_t modifier = msm_thinksmart_ubwc_supported(bo) ? DRM_FORMAT_MOD_QCOM_COMPRESSED :
-+							      combo->metadata.modifier;
++	uint64_t modifier = msm_can_allocate_a506_ubwc(bo) ? DRM_FORMAT_MOD_QCOM_COMPRESSED :
++							   combo->metadata.modifier;
 +	return msm_bo_create_for_modifier(bo, width, height, format, modifier);
  }
  
  static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
-@@ -388,6 +470,7 @@ static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
+@@ -388,6 +472,7 @@
  const struct backend backend_msm = {
  	.name = "msm",
  	.init = msm_init,
@@ -176,6 +180,3 @@ index 32168eb..49593e6 100644
  	.bo_create = msm_bo_create,
  	.bo_create_with_modifiers = msm_bo_create_with_modifiers,
  	.bo_destroy = drv_gem_bo_destroy,
--- 
-2.43.0
-

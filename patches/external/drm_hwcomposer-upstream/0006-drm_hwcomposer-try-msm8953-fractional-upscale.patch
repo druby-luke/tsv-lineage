@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Mon, 07 Dec 2026 21:37:48 -0800
+Subject: [PATCH] drm_hwcomposer: retry bounded fractional RGBX upscales
+
+Accept stable, intact, fully opaque linear RGBX from 5:4 through
+2:1 per scaled axis. Preserve the exact 2x policy for other qualified
+formats, the whole-stack test and the original fallback.
+
+Origin: Local ThinkSmart View port
+Base-commit: 30e7b376bbccc4977a17e38ee881aa08580a6a7a
+---
+
+diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
+--- a/compositor/GenericCompositionPlanner.cpp
++++ b/compositor/GenericCompositionPlanner.cpp
+@@ -84,6 +84,16 @@
+   const auto dst_height = static_cast<uint32_t>(dst.Height());
+   const bool scale_x = dst_width == uint64_t{2} * bi->width;
+   const bool scale_y = dst_height == uint64_t{2} * bi->height;
++  if (bi->format == DRM_FORMAT_XBGR8888 &&
++      bi->modifiers[0] == DRM_FORMAT_MOD_LINEAR && pi.alpha == kAlphaOpaque) {
++    return (dst_width > bi->width || dst_height > bi->height) &&
++           (dst_width == bi->width ||
++            (uint64_t{4} * dst_width >= uint64_t{5} * bi->width &&
++             dst_width <= uint64_t{2} * bi->width)) &&
++           (dst_height == bi->height ||
++            (uint64_t{4} * dst_height >= uint64_t{5} * bi->height &&
++             dst_height <= uint64_t{2} * bi->height));
++  }
+   return (scale_x || scale_y) && (scale_x || dst_width == bi->width) &&
+          (scale_y || dst_height == bi->height);
+ }
+diff --git a/hwc/HwcLayerTest.cpp b/hwc/HwcLayerTest.cpp
+--- a/hwc/HwcLayerTest.cpp
++++ b/hwc/HwcLayerTest.cpp
+@@ -322,6 +322,34 @@
+   const auto released = planner_.ValidateDisplay(&display_);
+   EXPECT_EQ(released.composition.composition_types.at(&scale),
+             CompositionType::kDevice);
++}
++
++TEST_F(RgbUpscalePlannerTest, FractionalUpscaleUsesQualifiedGeometry) {
++  auto layer = CompositorTestUtils::CreateLayer(
++      &display_, IRect{0, 0, 200, 240}, 0, CompositionType::kDevice, 1.0F,
++      DRM_FORMAT_XBGR8888);
++  CompositorTestUtils::SetScalingGpuHold(layer, kHold, &FakeNow);
++  auto ui = CreateLayer();
++  ON_CALL(display_, TestComposition(::testing::_))
++      .WillByDefault(Return(CommitStatus::Success()));
++  auto composition_type = [&]() {
++    return planner_.ValidateDisplay(&display_).composition.composition_types.at(
++        &layer);
++  };
++
++  const FRect crop{0, 0, 200, 240};
++  SetGeometry(layer, crop, IRect{20, 10, 270, 250});
++  Compose({&layer, &ui}, 2);
++  EXPECT_EQ(composition_type(), CompositionType::kDevice);
++
++  SetGeometry(layer, crop, IRect{20, 10, 269, 250});
++  Compose({&layer, &ui}, 2);
++  EXPECT_EQ(composition_type(), CompositionType::kClient);
++
++  SetGeometry(layer, crop, IRect{20, 10, 270, 250});
++  layer.SetLayerProperties({.alpha = 0.5F});
++  Compose({&layer, &ui}, 2);
++  EXPECT_EQ(composition_type(), CompositionType::kClient);
+ }
+ 
+ }  // namespace

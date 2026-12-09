@@ -1,46 +1,18 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Chris Paslawski <chris@paslawski.me>
 Date: Sun, 6 Dec 2026 23:52:16 -0800
-Subject: [PATCH] drm_hwcomposer: try a bounded MSM8953 RGB upscale
+Subject: [PATCH] drm_hwcomposer: retry stable exact 2x RGB upscales
 
-Keep the normal GPU-scaling composition as the fallback. Try one settled
-2x packed RGB layer from the edge of the client batch if removing it
-will not displace any device layers or split the batch. Prefer the
-candidate with more estimated client redraw work and verify the complete
-composition with a DRM test-only commit before using it.
-
-Keep the ThinkSmart policy opt-in. Other ratios, crop, transforms and
-unsupported layouts still use the existing composition logic.
+Prefer one stable edge of the contiguous client batch after the
+normal composition succeeds. Keep all existing device layers and use
+DRM test-only to validate the resulting composition. When GPU scaling is forced,
+retry eligible stable upscales without a separate feature switch.
 
 Origin: Local ThinkSmart View port
 Base-commit: 30e7b376bbccc4977a17e38ee881aa08580a6a7a
 ---
- backend/GenericBackend.cpp               |   3 +-
- compositor/GenericCompositionPlanner.cpp | 104 ++++++++++++++++++++++++++++-
- compositor/GenericCompositionPlanner.h   |   8 +++
- hwc/HwcLayer.cpp                          |  16 +++++
- hwc/HwcLayer.h                            |   4 ++
- hwc/HwcLayerTest.cpp                      | 109 ++++++++++++++++++++++++++++++
- utils/properties.cpp                      |   4 ++
- utils/properties.h                        |   1 +
- 8 files changed, 246 insertions(+), 3 deletions(-)
 
-diff --git a/backend/GenericBackend.cpp b/backend/GenericBackend.cpp
-index b440d56..df9b159 100644
---- a/backend/GenericBackend.cpp
-+++ b/backend/GenericBackend.cpp
-@@ -70,7 +70,8 @@ std::unique_ptr<CompositionPlanner> GenericBackend::CreateCompositionPlanner() {
-     return std::make_unique<GenericLayerMapperCompositionPlanner>();
-   }
- 
--  return std::make_unique<GenericCompositionPlanner>();
-+  return std::make_unique<GenericCompositionPlanner>(
-+      Properties::Msm8953RgbUpscale());
- }
- 
- std::unique_ptr<AtomicCommitSink> GenericBackend::CreateAtomicCommitSink() {
 diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
-index 24a7094..42808e7 100644
 --- a/compositor/GenericCompositionPlanner.cpp
 +++ b/compositor/GenericCompositionPlanner.cpp
 @@ -16,9 +16,12 @@
@@ -56,7 +28,7 @@ index 24a7094..42808e7 100644
  #include <tuple>
  #include <utility>
  #include <vector>
-@@ -48,6 +51,43 @@ const HwcLayer* GetCursorLayer(const std::vector<const HwcLayer*>& layers) {
+@@ -48,6 +51,43 @@
    return *it;
  }
  
@@ -100,22 +72,22 @@ index 24a7094..42808e7 100644
  }  // namespace
  
  auto GenericCompositionPlanner::ValidateDisplay(
-@@ -145,10 +185,71 @@ auto GenericCompositionPlanner::ValidateDisplay(
+@@ -145,8 +185,69 @@
      validated_composition.cursor_plane_validated = success;
    }
  
-+  if (success && try_rgb_upscale_ && display->ForcedScalingWithGpu()) {
++  if (success && display->ForcedScalingWithGpu()) {
 +    TryRgbUpscale(display, layers, validated_composition);
 +  }
 +
    return {.composition = std::move(validated_composition),
            .short_circuited = false};
- }
- 
++}
++
 +void GenericCompositionPlanner::TryRgbUpscale(
 +    const ICompositorDisplay* display,
 +    const std::vector<const HwcLayer*>& layers,
-+    ValidatedComposition& composition) {
++    ValidatedComposition& composition) const {
 +  const HwcLayer* first_client = nullptr;
 +  const HwcLayer* last_client = nullptr;
 +  size_t num_client = 0;
@@ -167,12 +139,10 @@ index 24a7094..42808e7 100644
 +  if (display->TestComposition(candidate).success) {
 +    composition = std::move(candidate);
 +  }
-+}
-+
+ }
+ 
  std::tuple<size_t, size_t> GenericCompositionPlanner::GetClientLayers(
-     const ICompositorDisplay* display,
-     const std::vector<const HwcLayer*>& layers, bool use_cursor_plane) {
-@@ -172,8 +273,7 @@ bool GenericCompositionPlanner::IsClientLayer(const ICompositorDisplay* display,
+@@ -172,8 +273,7 @@
                                                const HwcLayer* layer) {
    return !HardwareSupportsLayerType(layer->GetSfType()) ||
           !layer->IsLayerUsableAsDevice() || display->CtmByGpu() ||
@@ -183,40 +153,22 @@ index 24a7094..42808e7 100644
  
  bool GenericCompositionPlanner::HardwareSupportsLayerType(
 diff --git a/compositor/GenericCompositionPlanner.h b/compositor/GenericCompositionPlanner.h
-index d43053c..80ec1ee 100644
 --- a/compositor/GenericCompositionPlanner.h
 +++ b/compositor/GenericCompositionPlanner.h
-@@ -32,10 +32,16 @@ class HwcLayer;
- // Implementation of CompositionPlanner built on top of upstream drm uAPI.
- class GenericCompositionPlanner : public CompositionPlanner {
-  public:
-+  explicit GenericCompositionPlanner(bool try_rgb_upscale = false)
-+      : try_rgb_upscale_(try_rgb_upscale) {
-+  }
-   ~GenericCompositionPlanner() override = default;
+@@ -36,6 +36,9 @@
    ValidationResult ValidateDisplay(const ICompositorDisplay* display) override;
  
   private:
-+  static void TryRgbUpscale(const ICompositorDisplay* display,
-+                            const std::vector<const HwcLayer*>& layers,
-+                            ValidatedComposition& composition);
++  void TryRgbUpscale(const ICompositorDisplay* display,
++                     const std::vector<const HwcLayer*>& layers,
++                     ValidatedComposition& composition) const;
    static std::tuple<size_t, size_t> GetClientLayers(
        const ICompositorDisplay* display,
        const std::vector<const HwcLayer*>& layers, bool use_cursor_plane);
-@@ -52,6 +58,8 @@ class GenericCompositionPlanner : public CompositionPlanner {
-       const ICompositorDisplay* display,
-       const std::vector<const HwcLayer*>& layers, size_t client_start,
-       size_t client_size, bool use_cursor_plane);
-+
-+  const bool try_rgb_upscale_;
- };
- 
- }  // namespace android::drm_hwcomposer
 diff --git a/hwc/HwcLayer.cpp b/hwc/HwcLayer.cpp
-index c2cb218..19f43ad 100644
 --- a/hwc/HwcLayer.cpp
 +++ b/hwc/HwcLayer.cpp
-@@ -38,6 +38,17 @@ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
+@@ -41,6 +41,17 @@
                                  layer_properties.display_frame;
    const bool scaled_before = geometry_changes &&
                               layer_data_.pi.RequireScalingOrPhasing();
@@ -234,7 +186,7 @@ index c2cb218..19f43ad 100644
  
    if (layer_properties.buffer) {
      if (layer_data_.fb != layer_properties.buffer->fb) {
-@@ -109,6 +120,11 @@ bool HwcLayer::RequireScalingOrPhasing() const {
+@@ -109,6 +120,11 @@
           now_() - *last_scaling_or_phasing_ < scaling_gpu_hold_;
  }
  
@@ -247,10 +199,9 @@ index c2cb218..19f43ad 100644
    if (!layer_data_.bi) {
      ALOGE("Internal error: PopulateLayerData called without valid bi.");
 diff --git a/hwc/HwcLayer.h b/hwc/HwcLayer.h
-index cdc8c25..98bcda7 100644
 --- a/hwc/HwcLayer.h
 +++ b/hwc/HwcLayer.h
-@@ -124,6 +124,9 @@ class HwcLayer {
+@@ -123,6 +123,9 @@
    // requested by SurfaceFlinger is never changed.
    bool RequireScalingOrPhasing() const;
  
@@ -260,7 +211,7 @@ index cdc8c25..98bcda7 100644
   private:
    using Clock = std::chrono::steady_clock;
  
-@@ -143,6 +146,7 @@ class HwcLayer {
+@@ -143,6 +146,7 @@
    // RequireScalingOrPhasing().
    std::optional<Clock::time_point> last_scaling_or_phasing_;
    Clock::duration scaling_gpu_hold_;
@@ -269,7 +220,6 @@ index cdc8c25..98bcda7 100644
    Clock::time_point (*now_)() = &Clock::now;
  
 diff --git a/hwc/HwcLayerTest.cpp b/hwc/HwcLayerTest.cpp
-index 633eda5..55d3c58 100644
 --- a/hwc/HwcLayerTest.cpp
 +++ b/hwc/HwcLayerTest.cpp
 @@ -19,6 +19,7 @@
@@ -280,7 +230,7 @@ index 633eda5..55d3c58 100644
  #include <chrono>
  #include <vector>
  
-@@ -192,6 +193,114 @@ TEST_F(HwcLayerScalingTest, GenericPlannerHonoursHold) {
+@@ -192,6 +193,136 @@
              CompositionType::kDevice);
  }
  
@@ -308,7 +258,7 @@ index 633eda5..55d3c58 100644
 +        .WillByDefault(Return(std::pair<uint32_t, uint32_t>{800, 1280}));
 +  }
 +
-+  GenericCompositionPlanner planner_{true};
++  GenericCompositionPlanner planner_;
 +};
 +
 +TEST_F(RgbUpscalePlannerTest,
@@ -348,6 +298,20 @@ index 633eda5..55d3c58 100644
 +            CompositionPlanner::FlattenReason::kNone);
 +}
 +
++TEST_F(RgbUpscalePlannerTest, DoesNotRetryWhenGpuScalingIsNotForced) {
++  auto scale = MakeUpscale(0, 20, 400);
++  auto ui = CreateLayer();
++  Compose({&scale, &ui}, 2);
++  ON_CALL(display_, ForcedScalingWithGpu()).WillByDefault(Return(false));
++
++  EXPECT_CALL(display_, TestComposition(::testing::_))
++      .Times(1)
++      .WillOnce(Return(CommitStatus::Failure(-ERANGE)));
++  const auto result = planner_.ValidateDisplay(&display_);
++  EXPECT_EQ(result.composition.composition_types.at(&scale),
++            CompositionType::kClient);
++}
++
 +TEST_F(RgbUpscalePlannerTest, LeavesBusyPlanesAlone) {
 +  auto scale = MakeUpscale(0, 20, 399);
 +  auto another_client = MakeUpscale(1, 20, 400);
@@ -378,47 +342,28 @@ index 633eda5..55d3c58 100644
 +            CompositionType::kClient);
 +}
 +
-+TEST_F(RgbUpscalePlannerTest, LeavesMovingUpscaleInClientBatch) {
++TEST_F(RgbUpscalePlannerTest, RetriesUpscaleAfterConfiguredHold) {
 +  auto scale = MakeUpscale(0, 20, 400);
 +  auto ui = CreateLayer();
++  const auto hold = milliseconds(200);
++  CompositorTestUtils::SetScalingGpuHold(scale, hold, &FakeNow);
 +  Compose({&scale, &ui}, 2);
 +  SetGeometry(scale, FRect{0, 0, 200, 240}, IRect{21, 10, 421, 490});
 +
 +  EXPECT_CALL(display_, TestComposition(::testing::_))
-+      .Times(1)
-+      .WillOnce(Return(CommitStatus::Success()));
-+  const auto result = planner_.ValidateDisplay(&display_);
-+  EXPECT_EQ(result.composition.composition_types.at(&scale),
++      .Times(3)
++      .WillRepeatedly(Return(CommitStatus::Success()));
++  fake_now += hold - milliseconds(1);
++  const auto held = planner_.ValidateDisplay(&display_);
++  EXPECT_EQ(held.composition.composition_types.at(&scale),
 +            CompositionType::kClient);
++
++  fake_now += milliseconds(1);
++  const auto released = planner_.ValidateDisplay(&display_);
++  EXPECT_EQ(released.composition.composition_types.at(&scale),
++            CompositionType::kDevice);
 +}
 +
  }  // namespace
  }  // namespace android::drm_hwcomposer
  
-diff --git a/utils/properties.cpp b/utils/properties.cpp
-index 0166ef4..dad81f5 100644
---- a/utils/properties.cpp
-+++ b/utils/properties.cpp
-@@ -166,6 +166,10 @@ auto Properties::ScalingGpuHoldMs() -> int32_t {
-   return kHoldMs;
- }
- 
-+auto Properties::Msm8953RgbUpscale() -> bool {
-+  return property_get_bool("vendor.hwc.drm.msm8953_rgb_upscale", 0) != 0;
-+}
-+
- auto Properties::EnableVirtualDisplay() -> bool {
-   return (property_get_bool("vendor.hwc.drm.enable_virtual_display", 0) != 0);
- }
-diff --git a/utils/properties.h b/utils/properties.h
-index 9914eeb..999ed05 100644
---- a/utils/properties.h
-+++ b/utils/properties.h
-@@ -33,6 +33,7 @@ class Properties {
-   static auto UseOverlayPlanes() -> bool;
-   static auto ScaleWithGpu() -> bool;
-   static auto ScalingGpuHoldMs() -> int32_t;
-+  static auto Msm8953RgbUpscale() -> bool;
-   static auto EnableVirtualDisplay() -> bool;
-   static auto EnableExternalDisplays() -> bool;
-   static auto EnableHdcpOnHotplug() -> bool;
