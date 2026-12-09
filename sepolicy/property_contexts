@@ -1,2 +1,4 @@
 persist.vendor.thinksmart.fluence.enabled u:object_r:vendor_thinksmart_fluence_enabled_prop:s0 exact enum true false
+vendor.hwc.drm.scale_with_gpu u:object_r:vendor_hwc_drm_prop:s0 exact bool
+vendor.hwc.drm.scaling_gpu_hold_ms u:object_r:vendor_hwc_drm_prop:s0 exact int
 vendor.thinksmart.fluence.ready u:object_r:vendor_thinksmart_fluence_ready_prop:s0 exact bool

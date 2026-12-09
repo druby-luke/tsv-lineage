@@ -115,12 +115,15 @@ PRODUCT_VENDOR_PROPERTIES += \
     vendor.powerhal.interaction.min=1000 \
     vendor.powerhal.interaction.max=2000 \
     vendor.powerhal.interaction.offset=0 \
-    vendor.hwc.drm.scale_with_gpu=1 \
-    vendor.hwc.drm.scaling_gpu_hold_ms=750 \
     ro.vendor.v4l2_codec2.decoder.supported.h264=true \
     ro.vendor.v4l2_codec2.decoder.supported.hevc=true \
     ro.vendor.v4l2_codec2.decode_concurrent_instances=1 \
     debug.stagefright.c2-poolmask=0xfe0000
+
+# Prefer GPU scaling during motion; retry stable RGB upscales through KMS.
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.hwc.drm.scale_with_gpu=1 \
+    vendor.hwc.drm.scaling_gpu_hold_ms=750
 
 # No multisampled EGLConfigs (Mesa patch 0021). The Adreno 506 has no
 # EXT_multisampled_render_to_texture, so a 4x MSAA window costs a full MSAA render and

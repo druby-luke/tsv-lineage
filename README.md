@@ -48,7 +48,7 @@ recur on later boots. See [FLASHING.md](FLASHING.md#first-boot).
 | Platform / mainline sources | LineageOS `lineage-24.0`; exact revisions in the [locked manifest](manifests/locked.xml) |
 | Community kernel configuration | `upstream/xiaomi-mainline` Git submodule |
 | Changes to upstream projects | `patches/<Android project path>/0001-description.patch` |
-| Private firmware | 29 files; recorded checksum sets per stock release in [`config/firmware-*.sha256`](config/) (200628.084, 210228.109, 210507.111, 211116.114 and a mixed 211116.114 profile); not distributed |
+| Private firmware | 29 files; recorded checksum sets per stock release in [`config/firmware-*.sha256`](config/); not distributed |
 | Build host | x86-64 Linux; dependencies in [Dockerfile](Dockerfile); budget **350 GiB free** |
 | Installation | Stock GPT and working [EDL](https://github.com/bkerler/edl) setup; see [FLASHING.md](FLASHING.md) |
 

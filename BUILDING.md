@@ -107,12 +107,12 @@ Use `firmware-update/NON-HLOS.bin` as the modem image and reconstruct the raw
 vendor image from `vendor.transfer.list` and `vendor.new.dat.br` for `--stock`.
 The OTA does not include the separate DSP partition image used for Fluence.
 
-For the [mixed 211116.114 profile](config/firmware-CD_18781Y.211116.114-v111-adsp-wifi.sha256),
-extract each release separately first. Use the complete `adsp.*` set and
-`ath10k/QCA9379/hw1.0/firmware-sdio-5.bin` from `210507.111`, which has newer
-Lenovo ADSP and Wi-Fi builds. Use the 211116.114 outputs for the other paths.
-Run `sha256sum -c` against the mixed profile from the assembled firmware
-directory before building.
+Use the [mixed 211116.114 profile](config/firmware-CD_18781Y.211116.114-v111-adsp-wifi.sha256)
+for release builds. Extract each stock release separately first. Use the
+complete `adsp.*` set and `ath10k/QCA9379/hw1.0/firmware-sdio-5.bin` from
+`210507.111`, which has newer Lenovo ADSP and Wi-Fi builds. Use the 211116.114
+outputs for the other paths. Pure stock profiles remain available for
+reproducing or comparing older builds.
 
 For another stock version, put `--allow-unknown` before `--stock` or
 `--android-vendor` to bypass known-set checksums with a warning. Missing or empty
@@ -150,10 +150,10 @@ bash "$DEVICE/tools/extract-firmware.sh" --stock \
 
 ### Read firmware with root ADB
 
-Alternatively, for a device already running this port, read its vendor partition
-on the host. The helper uses the calibrated RCA if present or converts the raw
-speaker tuning from an older vendor image. This requires root ADB and a
-read-only `/vendor` mount:
+Alternatively, reuse the vendor image from a known mixed-profile build, or read
+it from a device already running this port. The helper uses the calibrated RCA
+if present or converts the raw speaker tuning from an older vendor image.
+Reading from the device requires root ADB and a read-only `/vendor` mount:
 
 ```sh
 mkdir -p private
@@ -172,6 +172,29 @@ command above with the speaker DSP file:
 
 ```sh
 adb exec-out cat /dev/block/by-name/modem > private/modem.img
+```
+
+### Assemble the release profile
+
+If starting from stock, extract the two releases into separate directories using
+the `--stock` command above with different inputs and output paths. With the
+V114 extraction in `$PRIVATE/firmware-v114` and the V111 extraction in
+`$PRIVATE/firmware-v111`, assemble the release tree:
+
+```sh
+test ! -e "$DEVICE/firmware" &&
+  cp -a "$PRIVATE/firmware-v114" "$DEVICE/firmware" &&
+  cp "$PRIVATE/firmware-v111"/adsp.* "$DEVICE/firmware/" &&
+  cp "$PRIVATE/firmware-v111/ath10k/QCA9379/hw1.0/firmware-sdio-5.bin" \
+    "$DEVICE/firmware/ath10k/QCA9379/hw1.0/"
+```
+
+Verify the release tree, whether assembled from stock or extracted from an
+existing mixed-profile vendor image:
+
+```sh
+(cd "$DEVICE" && cd firmware && sha256sum --check \
+  ../config/firmware-CD_18781Y.211116.114-v111-adsp-wifi.sha256)
 ```
 
 ### Add the private Fluence firmware

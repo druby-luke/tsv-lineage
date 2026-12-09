@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Mon, 07 Dec 2026 21:37:48 -0800
+Subject: [PATCH] drm/msm/dpu: admit bounded fractional QSEED2 RGBX enlargement
+
+Allow full, opaque linear RGBX enlargement from 5:4 through 2:1 on
+each scaled axis. Retain exact 2x for the other qualified formats and
+reject reductions and shallow scales in the atomic plane check.
+
+Origin: Local ThinkSmart View port
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+---
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -780,9 +780,10 @@
+ 	return 0;
+ }
+ 
+-static bool dpu_qseed2_can_scale_axis(u32 src, u32 dst)
++static bool dpu_qseed2_can_scale_axis(u32 src, u32 dst, bool fractional)
+ {
+-	return src == dst || dst == 2 * src;
++	return src == dst || dst == 2 * src ||
++	       (fractional && 4 * dst >= 5 * src && dst < 2 * src);
+ }
+ 
+ static bool dpu_qseed2_can_scale(const struct dpu_sw_pipe_cfg *cfg,
+@@ -793,6 +794,8 @@
+ 	struct drm_rect dst = drm_plane_state_dest(state);
+ 	struct drm_rect src_pixels;
+ 	u32 width = state->fb->width, height = state->fb->height;
++	bool fractional = MSM_FORMAT_IS_LINEAR(fmt) && !fmt->alpha_enable &&
++			  state->alpha == DRM_BLEND_ALPHA_OPAQUE;
+ 
+ 	if ((fmt->pixel_format != DRM_FORMAT_ABGR8888 &&
+ 	     fmt->pixel_format != DRM_FORMAT_XBGR8888) ||
+@@ -806,8 +809,8 @@
+ 	drm_rect_fp_to_int(&src_pixels, &src);
+ 	return drm_rect_equals(&cfg->src_rect, &src_pixels) &&
+ 	       drm_rect_equals(&cfg->dst_rect, &dst) &&
+-	       dpu_qseed2_can_scale_axis(width, drm_rect_width(&dst)) &&
+-	       dpu_qseed2_can_scale_axis(height, drm_rect_height(&dst));
++	       dpu_qseed2_can_scale_axis(width, drm_rect_width(&dst), fractional) &&
++	       dpu_qseed2_can_scale_axis(height, drm_rect_height(&dst), fractional);
+ }
+ 
+ static int dpu_plane_atomic_check_pipe(struct dpu_plane *pdpu,
