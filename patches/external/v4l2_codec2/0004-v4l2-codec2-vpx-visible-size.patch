@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:00:00 +0100
+Subject: [PATCH] codec2: visible size of VP8/VP9 streams from the key frame header
+
+VP8 and VP9 carry no SPS, so the stateful decoder kept the 16-aligned coded size as the visible rectangle: 1080p VP9 came out as 1920x1088 with 8 rows of padding shown. Read width and height from the uncompressed header of key frames (VP9: also intra-only frames) and keep them for the following frames, the same way 0001 does for the AVC/HEVC SPS. Parser unit tests in v4l2_codec2_sps_test.
+
+Origin: Local ThinkSmart View port
+Base-commit: 6685af1c65467d0b550d7b904418f65059bc3cbb
+Apply in filename order within this project (after 0001-0003).
+
+---
+diff --git a/common/Android.bp b/common/Android.bp
+index 6b571c9..9fa503b 100644
+--- a/common/Android.bp
++++ b/common/Android.bp
+@@ -26,6 +26,7 @@ cc_library {
+         "NalParser.cpp",
+         "VideoTypes.cpp",
+         "VideoPixelFormat.cpp",
++        "VpxFrameHeader.cpp",
+     ],
+ 
+     export_include_dirs: [
+diff --git a/common/VpxFrameHeader.cpp b/common/VpxFrameHeader.cpp
+new file mode 100644
+index 0000000..f7afc10
+--- /dev/null
++++ b/common/VpxFrameHeader.cpp
+@@ -0,0 +1,93 @@
++// Copyright 2026 The ThinkSmart View port authors. BSD-style license (see the project's LICENSE).
++
++#include <v4l2_codec2/common/VpxFrameHeader.h>
++
++namespace android {
++namespace {
++
++class BitReader {
++public:
++    BitReader(const uint8_t* data, size_t size) : mData(data), mSize(size) {}
++
++    bool read(int bits, uint32_t* out) {
++        uint32_t v = 0;
++        for (int i = 0; i < bits; ++i) {
++            if (mPos >= mSize * 8) return false;
++            v = (v << 1) | ((mData[mPos / 8] >> (7 - mPos % 8)) & 1);
++            ++mPos;
++        }
++        *out = v;
++        return true;
++    }
++
++private:
++    const uint8_t* mData;
++    size_t mSize;
++    size_t mPos = 0;
++};
++
++bool setRect(uint32_t width, uint32_t height, Rect* visibleRect) {
++    if (width == 0 || height == 0 || !visibleRect) return false;
++    *visibleRect = Rect(0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height));
++    return true;
++}
++
++}  // namespace
++
++bool vp8KeyFrameVisibleRect(const uint8_t* data, size_t size, Rect* visibleRect) {
++    // 3-byte frame tag (bit 0 clear on key frames), start code 9d 01 2a, then 14-bit width and
++    // height, each with 2 scaling bits on top.
++    if (!data || size < 10) return false;
++    if (data[0] & 1) return false;
++    if (data[3] != 0x9d || data[4] != 0x01 || data[5] != 0x2a) return false;
++    const uint32_t width = (data[6] | (data[7] << 8)) & 0x3fff;
++    const uint32_t height = (data[8] | (data[9] << 8)) & 0x3fff;
++    return setRect(width, height, visibleRect);
++}
++
++bool vp9KeyFrameVisibleRect(const uint8_t* data, size_t size, Rect* visibleRect) {
++    if (!data) return false;
++    BitReader br(data, size);
++    uint32_t v, lo, hi;
++    if (!br.read(2, &v) || v != 2) return false;  // frame_marker
++    if (!br.read(1, &lo) || !br.read(1, &hi)) return false;
++    const uint32_t profile = (hi << 1) | lo;
++    if (profile == 3 && (!br.read(1, &v) || v != 0)) return false;  // reserved_zero
++    if (!br.read(1, &v)) return false;  // show_existing_frame
++    if (v) return false;
++    uint32_t frameType, showFrame, errorResilient;
++    if (!br.read(1, &frameType) || !br.read(1, &showFrame) || !br.read(1, &errorResilient))
++        return false;
++
++    bool readColorConfig = true;
++    bool refreshFlags = false;
++    if (frameType != 0) {  // not a key frame: only intra-only frames carry a size
++        // intra_only is only coded for frames that are not shown
++        uint32_t intraOnly = 0;
++        if (!showFrame && !br.read(1, &intraOnly)) return false;
++        if (!intraOnly) return false;
++        if (!errorResilient && !br.read(2, &v)) return false;  // reset_frame_context
++        readColorConfig = profile > 0;
++        refreshFlags = true;
++    }
++    if (!br.read(8, &v) || v != 0x49 || !br.read(8, &v) || v != 0x83 || !br.read(8, &v) ||
++        v != 0x42)
++        return false;  // frame_sync_code
++    if (readColorConfig) {
++        if (profile >= 2 && !br.read(1, &v)) return false;  // ten_or_twelve_bit
++        uint32_t colorSpace;
++        if (!br.read(3, &colorSpace)) return false;
++        if (colorSpace != 7) {  // not CS_RGB
++            if (!br.read(1, &v)) return false;  // color_range
++            if ((profile == 1 || profile == 3) && (!br.read(3, &v))) return false;  // ss_x, ss_y, 0
++        } else if ((profile == 1 || profile == 3) && !br.read(1, &v)) {
++            return false;  // reserved_zero
++        }
++    }
++    if (refreshFlags && !br.read(8, &v)) return false;  // refresh_frame_flags
++    uint32_t widthMinus1, heightMinus1;
++    if (!br.read(16, &widthMinus1) || !br.read(16, &heightMinus1)) return false;
++    return setRect(widthMinus1 + 1, heightMinus1 + 1, visibleRect);
++}
++
++}  // namespace android
+diff --git a/common/include/v4l2_codec2/common/VpxFrameHeader.h b/common/include/v4l2_codec2/common/VpxFrameHeader.h
+new file mode 100644
+index 0000000..b45ba34
+--- /dev/null
++++ b/common/include/v4l2_codec2/common/VpxFrameHeader.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 The ThinkSmart View port authors. BSD-style license (see the project's LICENSE).
++
++#ifndef ANDROID_V4L2_CODEC2_COMMON_VPX_FRAME_HEADER_H
++#define ANDROID_V4L2_CODEC2_COMMON_VPX_FRAME_HEADER_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <ui/Rect.h>
++
++namespace android {
++
++// Visible frame size from the uncompressed header of a VP8 or VP9 key frame (VP9: also intra-only
++// frames). Stateful decoders report the 16-aligned coded size; this gives the size the stream says
++// should be shown. Returns false for inter frames (keep the last size), shown-existing frames, and
++// anything malformed or too short.
++bool vp8KeyFrameVisibleRect(const uint8_t* data, size_t size, Rect* visibleRect);
++bool vp9KeyFrameVisibleRect(const uint8_t* data, size_t size, Rect* visibleRect);
++
++}  // namespace android
++
++#endif  // ANDROID_V4L2_CODEC2_COMMON_VPX_FRAME_HEADER_H
+diff --git a/common/tests/Android.bp b/common/tests/Android.bp
+index d50a1db..1d17da1 100644
+--- a/common/tests/Android.bp
++++ b/common/tests/Android.bp
+@@ -1,7 +1,10 @@
+ cc_test {
+     name: "v4l2_codec2_sps_test",
+     vendor: true,
+-    srcs: ["SpsTest.cpp"],
++    srcs: [
++        "SpsTest.cpp",
++        "VpxFrameHeaderTest.cpp",
++    ],
+     shared_libs: [
+         "libstagefright_foundation",
+         "libui",
+diff --git a/common/tests/VpxFrameHeaderTest.cpp b/common/tests/VpxFrameHeaderTest.cpp
+new file mode 100644
+index 0000000..bbe1615
+--- /dev/null
++++ b/common/tests/VpxFrameHeaderTest.cpp
+@@ -0,0 +1,146 @@
++#include <gtest/gtest.h>
++#include <v4l2_codec2/common/VpxFrameHeader.h>
++
++#include <vector>
++
++namespace android {
++namespace {
++
++class Bits {
++public:
++    void put(uint32_t value, int bits) {
++        for (int i = bits - 1; i >= 0; --i) {
++            if (mUsed % 8 == 0) mBytes.push_back(0);
++            if ((value >> i) & 1) mBytes.back() |= 0x80 >> (mUsed % 8);
++            ++mUsed;
++        }
++    }
++    std::vector<uint8_t> bytes(size_t padTo = 16) {
++        std::vector<uint8_t> b = mBytes;
++        if (b.size() < padTo) b.resize(padTo, 0);
++        return b;
++    }
++
++private:
++    std::vector<uint8_t> mBytes;
++    size_t mUsed = 0;
++};
++
++// VP9 key frame: profile 0 or 2, BT.709, limited range, given size.
++std::vector<uint8_t> vp9Key(int profile, uint32_t w, uint32_t h, bool intraOnly = false) {
++    Bits b;
++    b.put(2, 2);                // frame_marker
++    b.put(profile & 1, 1);      // profile_low_bit
++    b.put(profile >> 1, 1);     // profile_high_bit
++    if (profile == 3) b.put(0, 1);
++    b.put(0, 1);                // show_existing_frame
++    b.put(intraOnly ? 1 : 0, 1);  // frame_type: 0 = key
++    b.put(intraOnly ? 0 : 1, 1);  // show_frame (intra_only is only coded when 0)
++    b.put(0, 1);                // error_resilient_mode
++    if (intraOnly) {
++        b.put(1, 1);            // intra_only
++        b.put(0, 2);            // reset_frame_context
++    }
++    b.put(0x49, 8); b.put(0x83, 8); b.put(0x42, 8);   // sync code
++    if (!intraOnly || profile > 0) {
++        if (profile >= 2) b.put(0, 1);  // ten_or_twelve_bit
++        b.put(2, 3);                    // color_space BT.709
++        b.put(0, 1);                    // color_range
++        if (profile == 1 || profile == 3) { b.put(0, 1); b.put(0, 1); b.put(0, 1); }
++    }
++    if (intraOnly) b.put(0xff, 8);      // refresh_frame_flags
++    b.put(w - 1, 16);
++    b.put(h - 1, 16);
++    return b.bytes();
++}
++
++TEST(VpxFrameHeader, Vp9KeyFrame1080p) {
++    auto f = vp9Key(0, 1920, 1080);
++    Rect r;
++    ASSERT_TRUE(vp9KeyFrameVisibleRect(f.data(), f.size(), &r));
++    EXPECT_EQ(Rect(0, 0, 1920, 1080), r);
++}
++
++TEST(VpxFrameHeader, Vp9Profiles123) {
++    for (int p : {1, 2, 3}) {
++        auto f = vp9Key(p, 1280, 718);
++        Rect r;
++        ASSERT_TRUE(vp9KeyFrameVisibleRect(f.data(), f.size(), &r)) << "profile " << p;
++        EXPECT_EQ(Rect(0, 0, 1280, 718), r) << "profile " << p;
++    }
++}
++
++TEST(VpxFrameHeader, Vp9IntraOnlyProfile0) {
++    auto f = vp9Key(0, 640, 360, true);
++    Rect r;
++    ASSERT_TRUE(vp9KeyFrameVisibleRect(f.data(), f.size(), &r));
++    EXPECT_EQ(Rect(0, 0, 640, 360), r);
++}
++
++TEST(VpxFrameHeader, Vp9ShownNonKeyFrameIsIgnored) {
++    auto f = vp9Key(0, 1920, 1080);
++    f[0] |= 0x04;   // frame_type 1 with show_frame 1: an inter frame, no size in the header
++    Rect r;
++    EXPECT_FALSE(vp9KeyFrameVisibleRect(f.data(), f.size(), &r));
++}
++
++TEST(VpxFrameHeader, Vp9InterFrameAndShowExistingAreIgnored) {
++    Bits inter;
++    // hidden inter frame: show_frame 0, intra_only 0
++    inter.put(2, 2); inter.put(0, 2); inter.put(0, 1); inter.put(1, 1); inter.put(0, 1); inter.put(0, 1);
++    inter.put(0, 1);
++    auto f = inter.bytes();
++    Rect r;
++    EXPECT_FALSE(vp9KeyFrameVisibleRect(f.data(), f.size(), &r));
++    Bits existing;
++    existing.put(2, 2); existing.put(0, 2); existing.put(1, 1); existing.put(0, 3);
++    f = existing.bytes();
++    EXPECT_FALSE(vp9KeyFrameVisibleRect(f.data(), f.size(), &r));
++}
++
++TEST(VpxFrameHeader, Vp9RejectsBadMarkerSyncAndShortInput) {
++    auto f = vp9Key(0, 1920, 1080);
++    Rect r;
++    auto bad = f; bad[0] &= 0x3f;   // frame_marker 0
++    EXPECT_FALSE(vp9KeyFrameVisibleRect(bad.data(), bad.size(), &r));
++    bad = f; bad[1] ^= 0xff;        // sync code broken
++    EXPECT_FALSE(vp9KeyFrameVisibleRect(bad.data(), bad.size(), &r));
++    EXPECT_FALSE(vp9KeyFrameVisibleRect(f.data(), 4, &r));
++    EXPECT_FALSE(vp9KeyFrameVisibleRect(nullptr, 0, &r));
++}
++
++std::vector<uint8_t> vp8Key(uint32_t w, uint32_t h, uint32_t hscale = 0, uint32_t vscale = 0) {
++    // frame tag: key_frame bit 0 = key, version 0, show_frame 1, first_part_size 100
++    uint32_t tag = 0 | (0 << 1) | (1 << 4) | (100 << 5);
++    std::vector<uint8_t> f = {uint8_t(tag), uint8_t(tag >> 8), uint8_t(tag >> 16), 0x9d, 0x01, 0x2a,
++                              uint8_t(w), uint8_t((w >> 8) | (hscale << 6)),
++                              uint8_t(h), uint8_t((h >> 8) | (vscale << 6))};
++    f.resize(16, 0);
++    return f;
++}
++
++TEST(VpxFrameHeader, Vp8KeyFrame) {
++    auto f = vp8Key(1280, 720, 1, 2);   // scaling bits must not leak into the size
++    Rect r;
++    ASSERT_TRUE(vp8KeyFrameVisibleRect(f.data(), f.size(), &r));
++    EXPECT_EQ(Rect(0, 0, 1280, 720), r);
++}
++
++TEST(VpxFrameHeader, Vp8InterFrameAndBadStartCode) {
++    auto f = vp8Key(1280, 720);
++    Rect r;
++    auto inter = f; inter[0] |= 1;
++    EXPECT_FALSE(vp8KeyFrameVisibleRect(inter.data(), inter.size(), &r));
++    auto bad = f; bad[3] = 0;
++    EXPECT_FALSE(vp8KeyFrameVisibleRect(bad.data(), bad.size(), &r));
++    EXPECT_FALSE(vp8KeyFrameVisibleRect(f.data(), 9, &r));
++}
++
++TEST(VpxFrameHeader, ZeroSizeIsRejected) {
++    auto f = vp8Key(0, 720);
++    Rect r;
++    EXPECT_FALSE(vp8KeyFrameVisibleRect(f.data(), f.size(), &r));
++}
++
++}  // namespace
++}  // namespace android
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index 4ef2ae4..73a77a1 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -24,6 +24,7 @@
+ #include <v4l2_codec2/common/Fourcc.h>
+ #include <v4l2_codec2/common/H264NalParser.h>
+ #include <v4l2_codec2/common/HEVCNalParser.h>
++#include <v4l2_codec2/common/VpxFrameHeader.h>
+ #include <v4l2_codec2/plugin_store/DmabufHelpers.h>
+ 
+ namespace android {
+@@ -409,6 +410,19 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB
+             hasFrame |= mCodec == VideoCodec::H264 ? type >= 1 && type <= 5 : type <= 31;
+         }
+         if (hasFrame) visibleRect = mParsedVisibleRect;
++    } else if (!mIsSecure && (mCodec == VideoCodec::VP8 || mCodec == VideoCodec::VP9) &&
++               buffer->size > 0) {
++        // VPx has no SPS: the visible size is in the key frame header. Without it the
++        // decoder shows the 16-aligned coded size (1080p came out as 1920x1088).
++        C2ReadView view = buffer->dmabuf.map().get();
++        if (view.error() == C2_OK && buffer->size <= view.capacity()) {
++            Rect rect;
++            const bool key = mCodec == VideoCodec::VP8
++                    ? vp8KeyFrameVisibleRect(view.data(), buffer->size, &rect)
++                    : vp9KeyFrameVisibleRect(view.data(), buffer->size, &rect);
++            if (key) mParsedVisibleRect = rect;
++        }
++        visibleRect = mParsedVisibleRect;
+     }
+     // To determine if the DRC is pending, the access to the frame data is
+     // required. It's not possible to access the frame directly for the secure
