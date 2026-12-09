@@ -1,0 +1,6 @@
+# USAP pool (dalvik.vm.usap_pool_enabled): an unspecialized app process accepts its
+# session socket while it still runs as zygote, so the socket keeps zygote's label.
+# When the app later closes it, libcore's BlockGuardOs.close() reads SO_LINGER
+# first; the getsockopt is denied and the socket is closed without the linger
+# check. Harmless: keep it out of the audit log.
+dontaudit appdomain zygote:unix_stream_socket getopt;
