@@ -99,6 +99,17 @@ PRODUCT_SOONG_NAMESPACES += \
     $(DEVICE_PATH) \
     kernel/mainline/configs
 
+# USAP pool: zygote pre-forks app processes, so the ~20 ms zygote64 fork leaves the app start path
+# (empty-activity cold start -18 ms, ABBA); 3 waiting processes, ~8 MB PSS in total.
+# SurfaceFlinger work durations instead of offsets: app 21 ms / SF 11 ms (default 16.7 / 15.7): the
+# entry frames of the first fling after a cold start miss the app budget less often
+# (dropped vsyncs per first fling 2.0 -> 1.25, scroll-start latency 66 -> 61 ms, ABBA).
+PRODUCT_SYSTEM_PROPERTIES += \
+    dalvik.vm.usap_pool_enabled=true \
+    debug.sf.use_phase_offsets_as_durations=1 \
+    debug.sf.late.app.duration=21000000 \
+    debug.sf.late.sf.duration=11000000
+
 # Kiosk Satellite (2026.11.38+, jxlarrea/kiosk-satellite#1646) reads ro.kiosk_satellite.legacy_renderer at its
 # first start and then uses its Legacy renderer (Skia) and Legacy WebView renderer, which run smoothest on the
 # Adreno 506. Both stay switchable in its settings. Readable by apps via sepolicy/private/property_contexts.
