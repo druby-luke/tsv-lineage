@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 09:30:00 +0100
+Subject: [PATCH] zygote: close the USAP session socket before specialization
+
+A USAP accepts its session socket while it still runs as zygote, so the
+socket keeps zygote's SELinux label. The app never closed it; its
+finalizer closed it later, and libcore's BlockGuardOs.close() first
+reads SO_LINGER, which SELinux denies for an app on a zygote socket:
+every app started from the pool logged
+avc: denied { getopt } ... tcontext=u:r:zygote:s0 tclass=unix_stream_socket.
+
+Close the session socket right after the pid is written, in the same
+finally block that already closes the pool socket before
+specialization. The client (ZygoteProcess) has the pid once the write
+returns and closes its end after reading it; nothing in the USAP path
+uses the session socket afterwards (no peer-wait).
+
+Assisted-by: LLM
+---
+diff --git a/core/java/com/android/internal/os/Zygote.java b/core/java/com/android/internal/os/Zygote.java
+index 9c6b12cf6fe5..b061b1de247f 100644
+--- a/core/java/com/android/internal/os/Zygote.java
++++ b/core/java/com/android/internal/os/Zygote.java
+@@ -844,6 +844,12 @@ public final class Zygote {
+                             + ioEx.getMessage());
+                     throw new RuntimeException(ioEx);
+                 } finally {
++                    // The session socket was accepted while this process ran as zygote, so it
++                    // carries zygote's SELinux label. Close it here, before specialization: an
++                    // app closing it later is denied the SO_LINGER getsockopt that libcore's
++                    // close() does. The client has the pid once the write above returns and
++                    // closes its end after reading it.
++                    IoUtils.closeQuietly(sessionSocket);
+                     try {
+                         // Since the raw FD is created by init and then loaded from an environment
+                         // variable (as opposed to being created by the LocalSocketImpl itself),
+-- 
+2.47.0
