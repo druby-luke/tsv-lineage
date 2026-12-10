@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Wed, 09 Dec 2026 20:25:20 -0800
+Subject: [PATCH] codec2: retain the VPx stream crop and bound VP9 capabilities
+
+Snapshot the stream rectangle before CAPTURE negotiation on VP8 and VP9
+source changes. Venus reports the visible size in the source-change
+event but resets it to the padded allocation on S_FMT. Keep the
+existing post-format fallback and AVC/HEVC SPS handling.
+
+Allow devices with an overly broad VP9 driver menu to publish only
+8-bit Profile 0 through Level 5.1. The device codec XML separately
+bounds the supported picture size, frame rate and bitrate.
+
+Origin: Local ThinkSmart View port
+Source: https://github.com/LineageOS/android_external_v4l2_codec2
+Base-commit: 6685af1c65467d0b550d7b904418f65059bc3cbb
+Apply in filename order within this project.
+
+---
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index 4ef2ae4..b9d1cfb 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -300,7 +300,8 @@ bool V4L2Decoder::setupMinimalOutputFormat() {
+     return false;
+ }
+ 
+-bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory) {
++bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory,
++                                  bool sourceChange) {
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+ 
+@@ -311,6 +312,13 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
+     }
+     *numOutputBuffers = std::max(*numOutputBuffers, minOutputBuffersCount);
+ 
++    const ui::Size codedSize(format->fmt.pix_mp.width, format->fmt.pix_mp.height);
++    std::optional<Rect> streamRect;
++    if (sourceChange && (mCodec == VideoCodec::VP8 || mCodec == VideoCodec::VP9)) {
++        // Venus reports the stream crop at SOURCE_CHANGE, then resets it on CAPTURE S_FMT.
++        streamRect = queryVisibleRect(codedSize);
++    }
++
+     if (mOutputQueue->isStreaming()) {
+         mOutputQueue->streamoff();
+     }
+@@ -318,7 +326,6 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
+         mOutputQueue->deallocateBuffers();
+     }
+ 
+-    const ui::Size codedSize(format->fmt.pix_mp.width, format->fmt.pix_mp.height);
+     if (!setupOutputFormat(codedSize, format->fmt.pix_mp.pixelformat)) {
+         return false;
+     }
+@@ -328,15 +335,21 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
+         return false;
+     }
+     mCodedSize.set(adjustedFormat->fmt.pix_mp.width, adjustedFormat->fmt.pix_mp.height);
+-    mVisibleRect = getVisibleRect(mCodedSize);
+-
+-    ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s", *numOutputBuffers,
+-          toString(mCodedSize).c_str(), toString(mVisibleRect).c_str());
+     if (isEmpty(mCodedSize)) {
+         ALOGE("Failed to get resolution from V4L2 driver.");
+         return false;
+     }
+ 
++    const Rect codedRect(mCodedSize.width, mCodedSize.height);
++    if (streamRect && !contains(codedRect, *streamRect)) {
++        ALOGW("Stream crop %s exceeds the negotiated allocation %s", toString(*streamRect).c_str(),
++              toString(mCodedSize).c_str());
++        streamRect.reset();
++    }
++    mVisibleRect = streamRect ? *streamRect : queryVisibleRect(mCodedSize).value_or(codedRect);
++    ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s", *numOutputBuffers,
++          toString(mCodedSize).c_str(), toString(mVisibleRect).c_str());
++
+     mFrameAtDevice.clear();
+     mBlockIdToV4L2Id.clear();
+     while (!mReuseFrameQueue.empty()) {
+@@ -813,7 +826,7 @@ bool V4L2Decoder::changeResolution() {
+         mInitialEosBuffer = nullptr;
+     }
+ 
+-    if (!startOutputQueue(mMinNumOutputBuffers, V4L2_MEMORY_DMABUF)) {
++    if (!startOutputQueue(mMinNumOutputBuffers, V4L2_MEMORY_DMABUF, /*sourceChange=*/true)) {
+         ALOGE("Failed to start output queue during DRC.");
+         return false;
+     }
+@@ -1014,11 +1027,11 @@ std::optional<struct v4l2_format> V4L2Decoder::getFormatInfo() {
+     return format;
+ }
+ 
+-Rect V4L2Decoder::getVisibleRect(const ui::Size& codedSize) {
++std::optional<Rect> V4L2Decoder::queryVisibleRect(const ui::Size& codedSize) {
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+ 
+-    struct v4l2_rect* visible_rect = nullptr;
++    struct v4l2_rect visibleRect;
+     struct v4l2_selection selection_arg;
+     memset(&selection_arg, 0, sizeof(selection_arg));
+     selection_arg.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+@@ -1026,7 +1039,7 @@ Rect V4L2Decoder::getVisibleRect(const ui::Size& codedSize) {
+ 
+     if (mDevice->ioctl(VIDIOC_G_SELECTION, &selection_arg) == 0) {
+         ALOGV("VIDIOC_G_SELECTION is supported");
+-        visible_rect = &selection_arg.r;
++        visibleRect = selection_arg.r;
+     } else {
+         ALOGV("Fallback to VIDIOC_G_CROP");
+         struct v4l2_crop crop_arg;
+@@ -1035,25 +1048,21 @@ Rect V4L2Decoder::getVisibleRect(const ui::Size& codedSize) {
+ 
+         if (mDevice->ioctl(VIDIOC_G_CROP, &crop_arg) != 0) {
+             ALOGW("ioctl() VIDIOC_G_CROP failed");
+-            return Rect(codedSize.width, codedSize.height);
++            return std::nullopt;
+         }
+-        visible_rect = &crop_arg.c;
++        visibleRect = crop_arg.c;
+     }
+ 
+-    Rect rect(visible_rect->left, visible_rect->top, visible_rect->left + visible_rect->width,
+-              visible_rect->top + visible_rect->height);
+-    ALOGV("visible rectangle is %s", toString(rect).c_str());
+-    if (!contains(Rect(codedSize.width, codedSize.height), rect)) {
+-        ALOGW("visible rectangle %s is not inside coded size %s", toString(rect).c_str(),
+-              toString(codedSize).c_str());
+-        return Rect(codedSize.width, codedSize.height);
+-    }
+-    if (rect.isEmpty()) {
+-        ALOGW("visible size is empty");
+-        return Rect(codedSize.width, codedSize.height);
++    const int64_t right = int64_t{visibleRect.left} + visibleRect.width;
++    const int64_t bottom = int64_t{visibleRect.top} + visibleRect.height;
++    if (visibleRect.left < 0 || visibleRect.top < 0 || !visibleRect.width || !visibleRect.height ||
++        right > codedSize.width || bottom > codedSize.height) {
++        ALOGW("Invalid visible rectangle for coded size %s", toString(codedSize).c_str());
++        return std::nullopt;
+     }
+ 
+-    return rect;
++    return Rect(visibleRect.left, visibleRect.top, static_cast<int32_t>(right),
++                static_cast<int32_t>(bottom));
+ }
+ 
+ bool V4L2Decoder::sendV4L2DecoderCmd(bool start) {
+diff --git a/v4l2/V4L2Device.cpp b/v4l2/V4L2Device.cpp
+index f8df182..f903bac 100644
+--- a/v4l2/V4L2Device.cpp
++++ b/v4l2/V4L2Device.cpp
+@@ -33,6 +33,7 @@
+ #include <base/posix/eintr_wrapper.h>
+ #include <base/strings/stringprintf.h>
+ #include <base/thread_annotations.h>
++#include <cutils/properties.h>
+ #include <utils/Log.h>
+ 
+ #include <v4l2_codec2/common/Fourcc.h>
+@@ -2373,6 +2374,27 @@ SupportedCapabilities V4L2Device::queryDecodingCapabilities(VideoCodec codec) {
+             V4L2Device::Type::kDecoder, {V4L2Device::videoCodecToPixFmt(codec)});
+     caps.defaultProfile = V4L2Device::getDefaultProfile(codec);
+ 
++    // Some Venus kernels expose VP9 profiles and levels beyond firmware support.
++    if (codec == VideoCodec::VP9 &&
++        property_get_bool("ro.vendor.v4l2_codec2.decoder.vp9.limit_to_profile0_level51", false)) {
++        auto& profiles = caps.supportedProfiles;
++        profiles.erase(std::remove_if(profiles.begin(), profiles.end(), [](const auto& profile) {
++                           return profile.profile != C2Config::PROFILE_VP9_0;
++                       }),
++                       profiles.end());
++        caps.defaultProfile = C2Config::PROFILE_VP9_0;
++
++        auto& levels = caps.supportedLevels;
++        levels.erase(std::remove_if(levels.begin(), levels.end(), [](auto level) {
++                         return level > C2Config::LEVEL_VP9_5_1;
++                     }),
++                     levels.end());
++        if (levels.empty()) levels.push_back(C2Config::LEVEL_VP9_5_1);
++        if (std::find(levels.begin(), levels.end(), caps.defaultLevel) == levels.end()) {
++            caps.defaultLevel = levels.front();
++        }
++    }
++
+     return caps;
+ }
+ 
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+index 4b4fc8c..1fe72f4 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+@@ -82,7 +82,8 @@ private:
+     // Find the first output format and sets output to its minimal resolution.
+     bool setupMinimalOutputFormat();
+     // Allocates the at least |minOutputBuffersCount| of output buffers using set format
+-    bool startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory);
++    bool startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory,
++                          bool sourceChange = false);
+ 
+     void pumpDecodeRequest();
+ 
+@@ -96,7 +97,7 @@ private:
+ 
+     std::optional<size_t> getNumOutputBuffers();
+     std::optional<struct v4l2_format> getFormatInfo();
+-    Rect getVisibleRect(const ui::Size& codedSize);
++    std::optional<Rect> queryVisibleRect(const ui::Size& codedSize);
+     bool sendV4L2DecoderCmd(bool start);
+     bool tryV4L2DecoderCmd(bool start);
+ 
