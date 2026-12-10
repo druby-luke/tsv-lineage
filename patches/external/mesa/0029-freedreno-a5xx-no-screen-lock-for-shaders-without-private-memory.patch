@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 04:00:00 +0100
+Subject: [PATCH 29/29] freedreno/a5xx: no screen lock for shaders without
+ private memory
+
+Since pvtmem moved from the context to the screen (Mesa d2b497c4, prep for
+sharing a6xx program state across contexts), fd5_emit_shader_obj() takes the
+global screen lock on every program emit, twice per program. a6xx takes it once
+per cached program stateobj; a5xx has no such cache. In a WebView app the two
+GL threads (HWUI's RenderThread and Chromium's GPU thread) share the screen,
+so they wait on each other here.
+
+A shader with pvtmem_size == 0 needs no private-memory state. Emit zeros for
+it without the lock, which is what a context without pvtmem shaders emitted
+before d2b497c4. Shaders that do use private memory take the old path.
+
+Off-CPU profile of the GL threads in a heavy WebView dashboard: time under
+fd5_emit_shader_obj 5.0 % -> 0.9 %; app fps +2.5 to +2.8 % (ABBA), GL-thread
+CPU time per frame -2.4 %.
+
+Assisted-by: LLM
+---
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_program.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_program.c
+@@ -70,6 +70,23 @@
+ {
+    struct fd_screen *screen = ctx->screen;
+ 
++   /* A shader without private memory needs no pvtmem state: emit zeros
++    * without taking the screen lock. Since pvtmem moved to the screen, every
++    * program emit took the global screen lock, so the two GL threads of a
++    * WebView app (HWUI and Chromium's GPU thread) waited on each other here.
++    * This is what a context without pvtmem shaders emitted before that move.
++    */
++   if (so->pvtmem_size == 0) {
++      OUT_PKT4(ring, shader_obj_reg, 6);
++      OUT_RELOC(ring, so->bo, 0, 0, 0); /* SP_VS_OBJ_START */
++      OUT_RING(ring, A5XX_SP_VS_PVT_MEM_PARAM_MEMSIZEPERITEM(0) |
++                     A5XX_SP_VS_PVT_MEM_PARAM_HWSTACKOFFSET(0));
++      OUT_RING(ring, 0); /* SP_xS_PVT_MEM_ADDR */
++      OUT_RING(ring, 0);
++      OUT_RING(ring, A5XX_SP_VS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(0));
++      return;
++   }
++
+    fd_screen_lock(screen);
+    ir3_get_private_mem(screen, so);
+ 
+
+-- 
+2.47.0
