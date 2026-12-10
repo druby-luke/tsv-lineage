@@ -18,25 +18,20 @@ blending) and client-compose only that layer if not.
 
 Assisted-by: LLM
 ---
- compositor/GenericCompositionPlanner.cpp |  2 ++
- compositor/ICompositorDisplay.h          |  7 +++++++
- hwc/HwcDisplay.cpp                       | 10 ++++++++++
- hwc/HwcDisplay.h                         |  1 +
- 4 files changed, 20 insertions(+)
 
 diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
-index 24a7094..981a811 100644
+index 8f438e2..8f29310 100644
 --- a/compositor/GenericCompositionPlanner.cpp
 +++ b/compositor/GenericCompositionPlanner.cpp
-@@ -172,6 +172,8 @@ bool GenericCompositionPlanner::IsClientLayer(const ICompositorDisplay* display,
+@@ -283,6 +283,8 @@ bool GenericCompositionPlanner::IsClientLayer(const ICompositorDisplay* display,
                                                const HwcLayer* layer) {
    return !HardwareSupportsLayerType(layer->GetSfType()) ||
           !layer->IsLayerUsableAsDevice() || display->CtmByGpu() ||
 +         (layer->GetLayerData().bi &&
 +          !display->IsLayerSupportedByAnyPlane(layer->GetLayerData())) ||
-          (layer->RequireScalingOrPhasing() &&
-           display->ForcedScalingWithGpu());
+          (layer->RequireScalingOrPhasing() && display->ForcedScalingWithGpu());
  }
+ 
 diff --git a/compositor/ICompositorDisplay.h b/compositor/ICompositorDisplay.h
 index 73a4767..ccff12d 100644
 --- a/compositor/ICompositorDisplay.h
