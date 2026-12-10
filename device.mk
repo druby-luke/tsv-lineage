@@ -97,6 +97,11 @@ PRODUCT_SOONG_NAMESPACES += \
     $(DEVICE_PATH) \
     kernel/mainline/configs
 
+# Gralloc5 mapper preloaded in zygote (frameworks/native patch 0001): saves ~9 ms of library
+# loading per app start (EGL preload on RenderThread). Must match the allocator's mapper suffix.
+PRODUCT_SYSTEM_PROPERTIES += \
+    ro.ui.gralloc5_mapper_suffix=minigbm_upstream
+
 # Kiosk Satellite (2026.11.38+, jxlarrea/kiosk-satellite#1646) reads ro.kiosk_satellite.legacy_renderer at its
 # first start and then uses its Legacy renderer (Skia) and Legacy WebView renderer, which run smoothest on the
 # Adreno 506. Both stay switchable in its settings. Readable by apps via sepolicy/private/property_contexts.

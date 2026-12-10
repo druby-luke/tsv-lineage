@@ -1,0 +1,33 @@
+diff --git a/libs/ui/Gralloc5.cpp b/libs/ui/Gralloc5.cpp
+index d4ec87d535..e7b7bb8442 100644
+--- a/libs/ui/Gralloc5.cpp
++++ b/libs/ui/Gralloc5.cpp
+@@ -23,6 +23,7 @@
+ #include <aidl/android/hardware/graphics/allocator/BufferDescriptorInfo.h>
+ #include <aidl/android/hardware/graphics/common/StandardMetadataType.h>
+ #include <aidlcommonsupport/NativeHandle.h>
++#include <android-base/properties.h>
+ #include <android/binder_manager.h>
+ #include <android/hardware/graphics/mapper/IMapper.h>
+ #include <android/hardware/graphics/mapper/utils/IMapperMetadataTypes.h>
+@@ -316,6 +317,20 @@ void Gralloc5Mapper::preload() {
+     // TODO(b/261858155): Implement. We can't bounce off of IAllocator for this because zygote can't
+     // use binder. So when an alternate strategy of retrieving the library prefix is available,
+     // use that here.
++    //
++    // Until then a device can name the suffix in ro.ui.gralloc5_mapper_suffix. Loading the
++    // library here (with the vendor libraries it pulls into the sphal namespace) lets every app
++    // reuse the mapping instead of loading and relocating it on its first buffer. Only the
++    // library is loaded: AIMapper_loadIMapper() still runs in the app, so zygote opens nothing.
++    // The later load in loadIMapperLibrary() resolves to the same handle.
++    const std::string suffix = android::base::GetProperty("ro.ui.gralloc5_mapper_suffix", "");
++    if (suffix.empty()) {
++        return;
++    }
++    const std::string name = "mapper." + suffix + ".so";
++    if (!android_load_sphal_library(name.c_str(), RTLD_LOCAL | RTLD_NOW)) {
++        ALOGW("Failed to preload %s", name.c_str());
++    }
+ }
+ 
+ Gralloc5Mapper::Gralloc5Mapper() {
