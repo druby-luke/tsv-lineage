@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:30:00 +0100
+Subject: [PATCH] freedreno/a5xx: render small colour-restore batches in sysmem
+ on A506
+
+a5xx has no autotune history (no gmem_reason_mask), so the fallback
+picks GMEM for every batch with blending, a clear or more than five
+draws, also when the batch first has to restore its render target from
+memory. The restore loads the batch area into GMEM tile by tile and the
+resolve stores it back, so the area goes through DRAM twice even when
+the batch only draws a few layers on top. On the bandwidth-bound A506
+that costs more than drawing to memory directly.
+
+Only on A506, only for batches that restore colour and nothing else
+(no depth/stencil restore), that have no clear, are single-sampled and
+have at most FD_A506_RESTORE_MAX_DRAWS draws (Android:
+debug.mesa.fd.a506.restore.max.draws; -1 = no limit). Everything else
+keeps the existing choice; FD_MESA_DEBUG=gmem still forces GMEM.
+
+Assisted-by: LLM
+---
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index cb547236..9554ee43 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -709,6 +709,9 @@ flush_ring(struct fd_batch *batch)
+    }
+ }
+ 
++/* -1 = no draw limit (debug.mesa.fd.a506.restore.max.draws on Android) */
++DEBUG_GET_ONCE_NUM_OPTION(a506_restore_max_draws, "FD_A506_RESTORE_MAX_DRAWS", -1)
++
+ void
+ fd_gmem_render_tiles(struct fd_batch *batch)
+ {
+@@ -745,6 +748,20 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+       }
+    }
+ 
++   /* A506: a batch that has to restore its colour target moves that area
++    * through memory twice in GMEM mode (restore + resolve). a5xx has no
++    * autotune history, so render a batch with few draws directly instead.
++    * Batches that clear, or restore depth/stencil, keep the autotune choice.
++    */
++   if (!sysmem && ctx->emit_sysmem_prep && ctx->screen->gpu_id == 506 &&
++       (batch->restore & FD_BUFFER_COLOR) &&
++       !(batch->restore & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) &&
++       !batch->cleared && pfb->samples <= 1 && !FD_DBG(GMEM)) {
++      int64_t max_draws = debug_get_option_a506_restore_max_draws();
++      if (max_draws < 0 || batch->num_draws <= max_draws)
++         sysmem = true;
++   }
++
+    if (FD_DBG(SYSMEM))
+       sysmem = true;
+ 
+-- 
+2.47.0
