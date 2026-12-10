@@ -13,10 +13,52 @@ off-CPU profile of a heavy dashboard).
 
 Enable the submit thread again, opt-in with
 vendor.mesa.msm.threaded_submit=1 (Android). Fence fds and CPU access to
-busy BOs wait for the thread, as before 8416bc1c.
+busy BOs wait for the thread, as before 8416bc1c. Two things the thread
+makes visible are fixed for both modes:
+
+- A fence that backs a syncobj (semaphore) imports the submit's fence
+  fd; that fd only exists once the thread has run the ioctl, so wait for
+  the submit first (fd_fence_flush()).
+- The submit ioctl read pipe->no_implicit_sync when it ran. A later
+  submit can set that flag (in/out fence fd) while an earlier one is
+  still queued, so the earlier one would lose implicit sync. Take the
+  value when the submit is queued, under submit_lock, which is the
+  moment the synchronous path reads it.
 
 Assisted-by: LLM
 ---
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+index 7f50fccb..cfb4cead 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -291,6 +291,8 @@ flush_deferred_submits(struct fd_device *dev)
+ 
+    struct util_queue_fence *fence = &fd_submit->out_fence->ready;
+ 
++   fd_submit->no_implicit_sync = submit->pipe->no_implicit_sync;
++
+    DEBUG_MSG("enqueue: %u", submit->fence);
+ 
+    if (fd_device_threaded_submit(submit->pipe->dev)) {
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.h b/src/freedreno/drm/freedreno_ringbuffer_sp.h
+index 27d1873d..7a516bd3 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.h
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.h
+@@ -30,6 +30,12 @@ typedef int (*flush_submit_list_fn)(struct list_head *submit_list);
+ struct fd_submit_sp {
+    struct fd_submit base;
+ 
++   /* pipe->no_implicit_sync when the submit was queued for the kernel: a
++    * later submit on the pipe must not change the policy of one that the
++    * submit thread has not executed yet.
++    */
++   bool no_implicit_sync;
++
+    DECLARE_ARRAY(struct fd_bo *, bos);
+ 
+    /* Keep a separate table of sub-alloc BOs.. the backing objects are
+diff --git a/src/freedreno/drm/msm/msm_device.c b/src/freedreno/drm/msm/msm_device.c
+index e07c0fb3..aea12e5e 100644
 --- a/src/freedreno/drm/msm/msm_device.c
 +++ b/src/freedreno/drm/msm/msm_device.c
 @@ -12,6 +12,12 @@
@@ -32,7 +74,7 @@ Assisted-by: LLM
  static void
  msm_device_destroy(struct fd_device *dev)
  {
-@@ -45,6 +51,23 @@
+@@ -45,6 +51,23 @@ msm_device_new(int fd, drmVersionPtr version)
     dev->funcs = &funcs;
     dev->version = version->version_minor;
  
@@ -56,5 +98,33 @@ Assisted-by: LLM
     if (version->version_minor >= FD_VERSION_CACHED_COHERENT) {
        struct drm_msm_gem_new new_req = {
           .size = os_page_size,
+diff --git a/src/freedreno/drm/msm/msm_ringbuffer_sp.c b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
+index d2608a12..e3dbec48 100644
+--- a/src/freedreno/drm/msm/msm_ringbuffer_sp.c
++++ b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
+@@ -92,7 +92,7 @@ flush_submit_list(struct list_head *submit_list)
+       req.fence_fd = fd_submit->in_fence_fd;
+    }
+ 
+-   if (pipe->no_implicit_sync) {
++   if (fd_submit->no_implicit_sync) {
+       req.flags |= MSM_SUBMIT_NO_IMPLICIT;
+    }
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
+index effc9dde..ab98c9f4 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.c
++++ b/src/gallium/drivers/freedreno/freedreno_fence.c
+@@ -369,6 +369,10 @@ DBG("fence=%p, fence->fence=%p", fence, fence->fence);
+    if (fence->syncobj) {
+       int drm_fd = fd_device_fd(fence->screen->dev);
+       assert(fence->use_fence_fd);
++      /* With the submit thread, the fence fd only exists once the submit
++       * has reached the kernel:
++       */
++      fd_fence_flush(submit_fence);
+       drmSyncobjImportSyncFile(drm_fd, fence->syncobj, submit_fence->fence_fd);
+    }
+ }
 -- 
 2.47.0
