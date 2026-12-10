@@ -21,7 +21,9 @@ Boots to the Android UI with root ADB.
 | Thermal sensors | Working |
 | RTC | Working |
 | Internal storage | Working |
-| Hardware AVC/H.264 and HEVC/H.265 decoding | Working |
+| Hardware AVC/H.264 decoding | Up to 1920×1088 at 60 fps or 1280×720 at 136 fps, 40 Mb/s |
+| Hardware HEVC/H.265 Main decoding | Up to 1920×1088 at 50 fps or 1280×720 at 90 fps, 20 Mb/s |
+| Hardware VP8 and VP9 Profile 0 decoding | Up to 1920×1088 (or portrait), 90 fps, 100 Mb/s |
 | Camera | Working (S5KC505A) |
 | Full system suspend | Not working |
 

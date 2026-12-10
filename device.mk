@@ -119,6 +119,7 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.v4l2_codec2.decoder.supported.hevc=true \
     ro.vendor.v4l2_codec2.decoder.supported.vp8=true \
     ro.vendor.v4l2_codec2.decoder.supported.vp9=true \
+    ro.vendor.v4l2_codec2.decoder.vp9.limit_to_profile0_level51=true \
     ro.vendor.v4l2_codec2.decode_concurrent_instances=1 \
     debug.stagefright.c2-poolmask=0xfe0000
 
