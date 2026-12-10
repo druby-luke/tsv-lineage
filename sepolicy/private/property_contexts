@@ -1,3 +1,5 @@
 persist.sys.tsv.    u:object_r:tsv_buttons_prop:s0
 # Kiosk Satellite reads this at its first start (device.mk); build_prop is readable by every domain
 ro.kiosk_satellite.legacy_renderer    u:object_r:build_prop:s0 exact int
+# zygote preloads the gralloc5 mapper library named by this (frameworks/native patch 0001)
+ro.ui.gralloc5_mapper_suffix    u:object_r:build_prop:s0 exact string
