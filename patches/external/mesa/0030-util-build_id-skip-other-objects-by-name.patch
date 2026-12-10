@@ -1,0 +1,76 @@
+From 5c5222a7887eaa5f623d2bb44e5a6e5219f482cb Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:43:41 +0100
+Subject: [PATCH] util/build_id: skip other objects by name before reading
+ their program headers
+
+build_id_find_nhdr_for_addr() walks every loaded object with
+dl_iterate_phdr() and reads each one's program headers to find the one
+that contains the address. In a process that was just forked from a
+zygote, those header pages are not mapped yet, so the walk costs one
+page fault per object. On Android (~200 objects) that is ~4 ms of every
+app's EGL start on a Cortex-A53 (ir3_disk_cache_init on freedreno).
+
+dladdr() already gives the object's path, and dl_iterate_phdr() reports
+the same path in dlpi_name, so compare the names first and only read the
+headers of the matching object. Fall back to the full walk if nothing
+matched.
+---
+ src/util/build_id.c | 20 ++++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/src/util/build_id.c b/src/util/build_id.c
+index 78d6398c..c5b449bd 100644
+--- a/src/util/build_id.c
++++ b/src/util/build_id.c
+@@ -59,6 +59,12 @@ struct callback_data {
+    /* Base address of shared object, taken from Dl_info::dli_fbase */
+    const void *dli_fbase;
+ 
++   /* Path of the shared object, taken from Dl_info::dli_fname. When set, objects
++    * with another name are skipped without reading their program headers: in a
++    * freshly forked process every such read is a page fault per object.
++    */
++   const char *dli_fname;
++
+    struct build_id_note *note;
+ };
+ 
+@@ -99,6 +105,9 @@ build_id_find_nhdr_callback(struct dl_phdr_info *info, size_t size, void *data_)
+ {
+    struct callback_data *data = data_;
+ 
++   if (data->dli_fname && info->dlpi_name && strcmp(info->dlpi_name, data->dli_fname) != 0)
++      return 0;
++
+    /* Calculate address where shared object is mapped into the process space.
+     * (Using the base address and the virtual address of the first LOAD segment)
+     */
+@@ -155,6 +164,7 @@ build_id_find_nhdr_for_addr(const void *addr)
+ 
+    struct callback_data data = {
+       .dli_fbase = info.dli_fbase,
++      .dli_fname = info.dli_fname,
+       .note = NULL,
+    };
+ 
+@@ -162,8 +172,14 @@ build_id_find_nhdr_for_addr(const void *addr)
+    if (!build_id_find_uuid_command(&data))
+       return NULL;
+ #else
+-   if (!dl_iterate_phdr(build_id_find_nhdr_callback, &data))
+-      return NULL;
++   /* First only look at the object with our name; fall back to all objects in
++    * case the dynamic linker reports the name differently in the two APIs.
++    */
++   if (!dl_iterate_phdr(build_id_find_nhdr_callback, &data)) {
++      data.dli_fname = NULL;
++      if (!dl_iterate_phdr(build_id_find_nhdr_callback, &data))
++         return NULL;
++   }
+ #endif /* DETECT_OS_APPLE */
+ 
+    return data.note;
+-- 
+2.56.1
+
