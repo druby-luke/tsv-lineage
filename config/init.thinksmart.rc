@@ -58,10 +58,6 @@ on post-fs-data
 # Reduce frequency churn on the shared CPU policy without pinning its clock.
 on property:sys.boot_completed=1
     write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 5000
-    # Keep the CPUs out of power collapse (exit latency 270 us) while the GPU is powered (kernel patch 0079):
-    # render threads no longer pay the exit latency per GPU interrupt. Heavy dashboard +11 %, web +9 % fps
-    # (jank 38 -> 23 %); idle power collapse stays (the GPU autosuspends after 250 ms); wall power +0.1 W at most.
-    write /sys/module/msm/parameters/gpu_cpu_latency_us 200
 
 # Performance mode (ThinkSmart settings > Performance, quick settings tile). ThinkSmartSettings writes
 # persist.sys.tsv.perf_mode; its system_ext init.tsvsettings.rc mirrors it into vendor.tsv.perf_mode.
