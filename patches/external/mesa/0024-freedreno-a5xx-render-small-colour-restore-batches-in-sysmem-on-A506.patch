@@ -15,8 +15,10 @@ that costs more than drawing to memory directly.
 Only on A506, only for batches that restore colour and nothing else
 (no depth/stencil restore), that have no clear, are single-sampled and
 have at most FD_A506_RESTORE_MAX_DRAWS draws (Android:
-debug.mesa.fd.a506.restore.max.draws; -1 = no limit). Everything else
-keeps the existing choice; FD_MESA_DEBUG=gmem still forces GMEM.
+debug.mesa.fd.a506.restore.max.draws; default 16, -1 = no limit,
+0 = off). Everything else keeps the existing choice; FD_MESA_DEBUG=gmem
+still forces GMEM. The default comes from a sweep on the dashboard
+pages: 16 and 64 were equal, without a limit WebView missed more frames.
 
 Assisted-by: LLM
 ---
@@ -28,8 +30,8 @@ index cb547236..9554ee43 100644
     }
  }
  
-+/* -1 = no draw limit (debug.mesa.fd.a506.restore.max.draws on Android) */
-+DEBUG_GET_ONCE_NUM_OPTION(a506_restore_max_draws, "FD_A506_RESTORE_MAX_DRAWS", -1)
++/* 0 = off, -1 = no draw limit (debug.mesa.fd.a506.restore.max.draws on Android) */
++DEBUG_GET_ONCE_NUM_OPTION(a506_restore_max_draws, "FD_A506_RESTORE_MAX_DRAWS", 16)
 +
  void
  fd_gmem_render_tiles(struct fd_batch *batch)
