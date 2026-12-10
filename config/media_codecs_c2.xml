@@ -1,39 +1,43 @@
 <?xml version="1.0" encoding="utf-8"?>
 <MediaCodecs>
-    <!-- Limits as on LOS 15.1 (same venus firmware): 1920x1088 at 1080p60 and 60 Mbit/s. Measured through
-         c2.v4l2: AVC/HEVC/VP9 1080p60 decode at 63-69 fps, AVC 33 Mbit/s 1080p30 at 48 fps. -->
     <Decoders>
         <MediaCodec name="c2.v4l2.avc.decoder" type="video/avc">
             <Limit name="size" min="64x64" max="1920x1088" />
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
             <Limit name="blocks-per-second" range="1-489600" />
-            <Limit name="bitrate" range="1-60000000" />
-            <Limit name="concurrent-instances" max="1" />
-        </MediaCodec>
-        <MediaCodec name="c2.v4l2.vp8.decoder" type="video/x-vnd.on2.vp8">
-            <Limit name="size" min="64x64" max="1920x1088" />
-            <Limit name="alignment" value="2x2" />
-            <Limit name="block-size" value="16x16" />
-            <Limit name="blocks-per-second" range="1-489600" />
-            <Limit name="bitrate" range="1-60000000" />
-            <Limit name="concurrent-instances" max="1" />
-        </MediaCodec>
-        <MediaCodec name="c2.v4l2.vp9.decoder" type="video/x-vnd.on2.vp9">
-            <Limit name="size" min="64x64" max="1920x1088" />
-            <Limit name="alignment" value="2x2" />
-            <Limit name="block-size" value="16x16" />
-            <Limit name="blocks-per-second" range="1-489600" />
-            <Limit name="bitrate" range="1-60000000" />
+            <Limit name="frame-rate" range="1-136" />
+            <Limit name="bitrate" range="1-40000000" />
             <Limit name="concurrent-instances" max="1" />
         </MediaCodec>
         <MediaCodec name="c2.v4l2.hevc.decoder" type="video/hevc">
             <Limit name="size" min="64x64" max="1920x1088" />
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
-            <Limit name="blocks-per-second" range="1-489600" />
-            <Limit name="bitrate" range="1-60000000" />
+            <Limit name="blocks-per-second" range="1-408000" />
+            <Limit name="frame-rate" range="1-90" />
+            <Limit name="bitrate" range="1-20000000" />
             <Limit name="concurrent-instances" max="1" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.vp8.decoder" type="video/x-vnd.on2.vp8">
+            <Limit name="size" min="64x64" max="1920x1088" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" range="1-734400" />
+            <Limit name="frame-rate" range="1-90" />
+            <Limit name="bitrate" range="1-100000000" />
+            <Limit name="concurrent-instances" max="1" />
+            <Feature name="can-swap-width-height" value="1" />
+        </MediaCodec>
+        <MediaCodec name="c2.v4l2.vp9.decoder" type="video/x-vnd.on2.vp9">
+            <Limit name="size" min="64x64" max="1920x1088" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" range="1-734400" />
+            <Limit name="frame-rate" range="1-90" />
+            <Limit name="bitrate" range="1-100000000" />
+            <Limit name="concurrent-instances" max="1" />
+            <Feature name="can-swap-width-height" value="1" />
         </MediaCodec>
     </Decoders>
 </MediaCodecs>

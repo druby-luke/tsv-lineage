@@ -125,29 +125,27 @@ PRODUCT_SYSTEM_PROPERTIES += \
     persist.sys.zram_enabled=1 \
     sys.use_memfd=true
 
-# vendor.mesa.egl.max.samples=0 (Mesa patch 0021): no multisampled EGLConfigs. The Adreno 506 has
-# no EXT_multisampled_render_to_texture, so a 4x MSAA window costs a full MSAA render + resolve
-# per frame; Flutter Impeller takes such a config whenever offered (twice as slow as Skia, list
-# scroll 34 -> 58 fps with the cap). Nothing in the platform asks for MSAA configs. To compare:
-# setprop debug.mesa.egl.max.samples 4 (debug. wins over vendor.), restart the app.
 PRODUCT_VENDOR_PROPERTIES += \
     persist.vendor.thinksmart.fluence.enabled=true \
     ro.hardware.camera=libcamera \
     ro.surface_flinger.supports_background_blur=0 \
     ro.vendor.qcom.soc.enable_modem_services=0 \
-    vendor.mesa.egl.max.samples=0 \
     vendor.powerhal.disp.idle_support=0 \
     vendor.powerhal.interaction.min=1000 \
     vendor.powerhal.interaction.max=2000 \
     vendor.powerhal.interaction.offset=0 \
-    vendor.hwc.drm.scale_with_gpu=1 \
-    vendor.hwc.drm.scaling_gpu_hold_ms=750 \
     ro.vendor.v4l2_codec2.decoder.supported.h264=true \
     ro.vendor.v4l2_codec2.decoder.supported.hevc=true \
     ro.vendor.v4l2_codec2.decoder.supported.vp8=true \
     ro.vendor.v4l2_codec2.decoder.supported.vp9=true \
+    ro.vendor.v4l2_codec2.decoder.vp9.limit_to_profile0_level51=true \
     ro.vendor.v4l2_codec2.decode_concurrent_instances=1 \
     debug.stagefright.c2-poolmask=0xfe0000
+
+# Prefer GPU scaling during motion; retry stable RGB upscales through KMS.
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.hwc.drm.scale_with_gpu=1 \
+    vendor.hwc.drm.scaling_gpu_hold_ms=750
 
 # No multisampled EGLConfigs (Mesa patch 0021). The Adreno 506 has no
 # EXT_multisampled_render_to_texture, so a 4x MSAA window costs a full MSAA render and

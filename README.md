@@ -1,9 +1,9 @@
-> **Fork by [druby-luke](https://github.com/druby-luke), branch `b54`.** Based on [salaman/tsv-lineage](https://github.com/salaman/tsv-lineage) `main` 1ae5397 (includes upstream's hardware UBWC on Adreno 506 and the DPU first-frame vote fix), with LineageOS 24.0 locked at 2026-12-05 (the December 2026 security fixes LineageOS had merged by then; the displayed patch level stays 2026-11-01 until LineageOS bumps it). Changes compared to upstream:
-> - **Upstream UBWC measured** (upstream fe4486d, on by default with `vendor.mesa.a506.ubwc=1`): same build, UBWC on vs off: WebView test page +16 % fps (page rate +12 %), GPU time per frame 12-30 % lower, app launches 3-5 % faster, display output pixel-identical. Upstream kernel patches 0073/0074 (DPU votes) come first; ours are renumbered 0075-0078.
+> **Fork by [druby-luke](https://github.com/druby-luke), branch `b63`.** Based on [salaman/tsv-lineage](https://github.com/salaman/tsv-lineage) `main` c16e311 (includes upstream's hardware UBWC on Adreno 506, QSEED2 RGB scaling, VP8/VP9 decode and the merged PRs up to #37), with LineageOS 24.0 locked at 2026-12-05 (the December 2026 security fixes LineageOS had merged by then; the displayed patch level stays 2026-11-01 until LineageOS bumps it). Changes compared to upstream:
+> - **Upstream UBWC measured** (upstream fe4486d, on by default with `vendor.mesa.a506.ubwc=1`): same build, UBWC on vs off: WebView test page +16 % fps (page rate +12 %), GPU time per frame 12-30 % lower, app launches 3-5 % faster, display output pixel-identical. Upstream kernel patches come first (up to 0078 and 0080); ours are 0079 and 0081-0084.
 > - **LineageOS lock 2026-12-05** (offered upstream as PR #23): `manifests/locked.xml` regenerated (86 projects moved). Two upstream patches dropped because LineageOS fixed the same thing (ffmpeg codec xml, unanchored flash LED rule); the others rebased.
-> - **Mic-mute button and camera slider as power button**, configurable in Settings > System > Buttons: `buttons/tsv-buttons` service (uinput KEY_POWER, EPOLLWAKEUP), `tsvsettings/`, `sepolicy/tsv_buttons.te`, kernel patch `0078` (gpio-keys `wakeup-source`). Opening the slider no longer launches the camera app.
-> - **Adreno 506 on a single GPU ring** (kernel `0075`, no preemption) against CP opcode lockups (PR #11 closed upstream; kept here). `0077` only adds a test parameter `msm.a5xx_nr_rings` (default 0 = no change) for the 4-ring vs 1-ring comparison; drop it once #11 is decided.
-> - **Hardware composer**: layers that no plane can take are composed on the GPU on their own instead of the whole frame (drm_hwcomposer `0005`). Kernel `0076` adds the QSEED2 scaler of the VIG pipe; it is off by default (`vendor.hwc.drm.scale_with_gpu=1`), enable with `setprop vendor.hwc.drm.scale_with_gpu 0`.
+> - **Mic-mute button and camera slider as power button**, configurable in Settings > System > Buttons: `buttons/tsv-buttons` service (uinput KEY_POWER, EPOLLWAKEUP), `tsvsettings/`, `sepolicy/tsv_buttons.te`, kernel patch `0083` (gpio-keys `wakeup-source`). Opening the slider no longer launches the camera app.
+> - **Adreno 506 on a single GPU ring** (kernel `0084`, no preemption) against CP opcode lockups (PR #11 closed upstream; kept here).
+> - **Hardware composer**: layers that no plane can take are composed on the GPU on their own instead of the whole frame (drm_hwcomposer `0007`). The QSEED2 scaler is upstream's (kernel 0075-0077, drm_hwcomposer 0005/0006).
 > - **Memory and I/O**: MGLRU on, BFQ I/O scheduler for the eMMC (background I/O priorities take effect), a few unused desktop kernel features off (`kconfigs/thinksmart.config`, `config/init.thinksmart.rc`).
 > - **Settings in single pane in portrait**, two-pane only in landscape. (PR #6)
 > - **Remove animations on by default** (Settings > Accessibility; applied once at first boot by ThinkSmartSettings, the user can turn animations back on), **no blur** (`ro.surface_flinger.supports_background_blur=0`)
@@ -34,13 +34,24 @@ Boots to the Android UI with root ADB.
 | Thermal sensors | Working |
 | RTC | Working |
 | Internal storage | Working |
-| Hardware AVC/H.264 and HEVC/H.265 decoding | Working |
+| Hardware AVC/H.264 decoding | Up to 1920×1088 at 60 fps or 1280×720 at 136 fps, 40 Mb/s |
+| Hardware HEVC/H.265 Main decoding | Up to 1920×1088 at 50 fps or 1280×720 at 90 fps, 20 Mb/s |
+| Hardware VP8 and VP9 Profile 0 decoding | Up to 1920×1088 (or portrait), 90 fps, 100 Mb/s |
 | Camera | Working (S5KC505A) |
 | Full system suspend | Not working |
 
 OTA installation is not supported. This is an experimental userdebug build
 with enforcing SELinux and verified boot disabled. The inherited userdebug
 `su` and `backuptool` domains remain permissive.
+
+The security patch level shown in Settings is the string LineageOS sets for
+the branch. The build contains the LineageOS sources at the revisions in the
+[locked manifest](manifests/locked.xml), which can already include fixes from a
+later bulletin before LineageOS updates that string.
+
+Known issue: on the first boot after a clean install, Wi-Fi can fail to come up
+(no `wlan0`, the Wi-Fi switch cannot be turned on). Reboot once; it does not
+recur on later boots. See [FLASHING.md](FLASHING.md#first-boot).
 
 ## Contents and requirements
 
@@ -52,7 +63,7 @@ with enforcing SELinux and verified boot disabled. The inherited userdebug
 | Platform / mainline sources | LineageOS `lineage-24.0`; exact revisions in the [locked manifest](manifests/locked.xml) |
 | Community kernel configuration | `upstream/xiaomi-mainline` Git submodule |
 | Changes to upstream projects | `patches/<Android project path>/0001-description.patch` |
-| Private firmware | 29 files; release builds use the [mixed 211116.114 profile](config/firmware-CD_18781Y.211116.114-v111-adsp-wifi.sha256); not distributed |
+| Private firmware | 29 files; recorded checksum sets per stock release in [`config/firmware-*.sha256`](config/); not distributed |
 | Build host | x86-64 Linux; dependencies in [Dockerfile](Dockerfile); budget **350 GiB free** |
 | Installation | Stock GPT and working [EDL](https://github.com/bkerler/edl) setup; see [FLASHING.md](FLASHING.md) |
 

@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Paslawski <chris@paslawski.me>
+Date: Mon, 7 Dec 2026 20:18:00 -0800
+Subject: [PATCH] drm/msm/dpu: center exact 2x QSEED2 RGBX samples
+
+Center the first output pixel in signed Q21 and extend both edges.
+Use this for linear RGBX while keeping the qualified zero-phase
+programming for exact 2x RGBA and compressed scanout.
+
+Origin: Local ThinkSmart View port
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+---
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -532,7 +532,7 @@
+ 	return div_u64((u64)src << PHASE_STEP_SHIFT, dst);
+ }
+ 
+-static int dpu_qseed2_end_extension(u32 src, u32 dst, u32 step)
++static int dpu_qseed2_end_extension(u32 src, u32 dst, u32 step, s32 init)
+ {
+ 	s64 end;
+ 
+@@ -540,19 +540,23 @@
+ 		return 0;
+ 
+ 	/* Bilinear needs the sample after the final source coordinate. */
+-	end = (s64)(dst - 1) * step -
++	end = init + (s64)(dst - 1) * step -
+ 	      (s64)(src - 1) * PHASE_STEP_UNIT_SCALE + BIT(PHASE_RESIDUAL);
+ 	return DIV_ROUND_UP_ULL(max_t(s64, end, 0), PHASE_STEP_UNIT_SCALE);
+ }
+ 
+ static void dpu_plane_setup_qseed2(struct dpu_hw_scaler3_cfg *cfg,
+ 				  struct dpu_hw_pixel_ext *ext,
+-				  u32 src_w, u32 src_h, u32 dst_w, u32 dst_h)
++				  u32 src_w, u32 src_h, u32 dst_w, u32 dst_h,
++				  bool center_phase)
+ {
+ 	u32 step_x = dpu_qseed2_phase_step(src_w, dst_w);
+ 	u32 step_y = dpu_qseed2_phase_step(src_h, dst_h);
+-	int right = dpu_qseed2_end_extension(src_w, dst_w, step_x);
+-	int bottom = dpu_qseed2_end_extension(src_h, dst_h, step_y);
++	/* Map the first output pixel center to the source grid in signed Q21. */
++	s32 init_x = center_phase ? ((s32)step_x - PHASE_STEP_UNIT_SCALE) >> 1 : 0;
++	s32 init_y = center_phase ? ((s32)step_y - PHASE_STEP_UNIT_SCALE) >> 1 : 0;
++	int right = dpu_qseed2_end_extension(src_w, dst_w, step_x, init_x);
++	int bottom = dpu_qseed2_end_extension(src_h, dst_h, step_y, init_y);
+ 	int i;
+ 
+ 	cfg->enable = src_w != dst_w || src_h != dst_h;
+@@ -562,10 +566,14 @@
+ 	for (i = 0; i < DPU_MAX_PLANES; i++) {
+ 		cfg->src_width[i] = src_w;
+ 		cfg->src_height[i] = src_h;
++		cfg->init_phase_x[i] = init_x;
++		cfg->init_phase_y[i] = init_y;
+ 		cfg->phase_step_x[i] = step_x;
+ 		cfg->phase_step_y[i] = step_y;
+ 		ext->roi_w[i] = src_w;
+ 		ext->roi_h[i] = src_h;
++		ext->num_ext_pxls_left[i] = ext->left_rpt[i] = init_x < 0;
++		ext->num_ext_pxls_top[i] = ext->top_rpt[i] = init_y < 0;
+ 		ext->num_ext_pxls_right[i] = right;
+ 		ext->num_ext_pxls_btm[i] = bottom;
+ 		ext->right_rpt[i] = right;
+@@ -591,10 +599,13 @@
+ 
+ 	if (dpu_pipe_has_qseed2(pipe_hw) &&
+ 	    (color_fill || !MSM_FORMAT_IS_YUV(fmt))) {
++		bool center_phase = MSM_FORMAT_IS_LINEAR(fmt) && !fmt->alpha_enable;
++
+ 		dpu_plane_setup_qseed2(&scaler3_cfg, &pixel_ext,
+ 				     src_width, src_height,
+ 				     color_fill ? src_width : dst_width,
+-				     color_fill ? src_height : dst_height);
++				     color_fill ? src_height : dst_height,
++				     center_phase);
+ 	} else {
+ 		_dpu_plane_setup_scaler3(pipe_hw, src_width, src_height,
+ 					dst_width, dst_height, &scaler3_cfg,
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c
+@@ -470,10 +470,14 @@
+ 	}
+ 
+ 	/* Packed RGB still uses both phase register pairs on VIG. */
+-	DPU_REG_WRITE(&ctx->hw, base + COMP0_3_INIT_PHASE_X, 0);
+-	DPU_REG_WRITE(&ctx->hw, base + COMP0_3_INIT_PHASE_Y, 0);
+-	DPU_REG_WRITE(&ctx->hw, base + COMP1_2_INIT_PHASE_X, 0);
+-	DPU_REG_WRITE(&ctx->hw, base + COMP1_2_INIT_PHASE_Y, 0);
++	DPU_REG_WRITE(&ctx->hw, base + COMP0_3_INIT_PHASE_X,
++		      cfg->init_phase_x[DPU_SSPP_COMP_0]);
++	DPU_REG_WRITE(&ctx->hw, base + COMP0_3_INIT_PHASE_Y,
++		      cfg->init_phase_y[DPU_SSPP_COMP_0]);
++	DPU_REG_WRITE(&ctx->hw, base + COMP1_2_INIT_PHASE_X,
++		      cfg->init_phase_x[DPU_SSPP_COMP_1_2]);
++	DPU_REG_WRITE(&ctx->hw, base + COMP1_2_INIT_PHASE_Y,
++		      cfg->init_phase_y[DPU_SSPP_COMP_1_2]);
+ 	DPU_REG_WRITE(&ctx->hw, base + COMP0_3_PHASE_STEP_X,
+ 		      cfg->phase_step_x[DPU_SSPP_COMP_0]);
+ 	DPU_REG_WRITE(&ctx->hw, base + COMP0_3_PHASE_STEP_Y,
