@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:00:00 +0100
+Subject: [PATCH] zygote: optionally pre-size the child's fd table while it is
+ single-threaded
+
+An app opens 100+ file descriptors before its first frame (GPU render
+node, dmabufs, sync files, memfds). The kernel fd table starts at 64
+entries and doubles when it fills. Once RenderThread and the binder
+threads share the table, expand_fdtable() waits a full RCU grace period
+(~20 ms at HZ=250) before it frees the old table; on a ThinkSmart View
+that wait lands in RenderThread's first queueBuffer (fcntl(F_DUPFD) ->
+alloc_fd -> expand_files -> synchronize_rcu).
+
+The kernel skips the wait while only one task uses the table, which is
+the case in the child right after fork. ro.zygote.fd_table_min (off by
+default; debug.zygote.fd_table_min overrides it for measurements) grows
+the table there with one F_DUPFD at that index, closed right away.
+
+Assisted-by: LLM
+---
+diff --git a/core/jni/com_android_internal_os_Zygote.cpp b/core/jni/com_android_internal_os_Zygote.cpp
+index 15a7ee4..d5f5dd7 100644
+--- a/core/jni/com_android_internal_os_Zygote.cpp
++++ b/core/jni/com_android_internal_os_Zygote.cpp
+@@ -2452,6 +2452,24 @@ void zygote::ZygoteFailure(JNIEnv* env,
+ static std::set<int>* gPreloadFds = nullptr;
+ static bool gPreloadFdsExtracted = false;
+ 
++// Grow the child's fd table to ro.zygote.fd_table_min entries (debug.zygote.fd_table_min
++// overrides it for measurements) while the child still has a single thread. An app opens
++// 100+ fds during its first frame (render node, dmabufs, sync files); once RenderThread and
++// the binder threads share the table, every growth in expand_fdtable() waits a full RCU
++// grace period (~20 ms at HZ=250) on whichever thread needed the fd. With one thread the
++// kernel skips that wait.
++static void PresizeFdTable() {
++  int min_fds = android::base::GetIntProperty("debug.zygote.fd_table_min",
++                    android::base::GetIntProperty("ro.zygote.fd_table_min", 0));
++  if (min_fds <= 0 || min_fds > 4096) {
++    return;
++  }
++  int fd = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, min_fds - 1);
++  if (fd >= 0) {
++    close(fd);
++  }
++}
++
+ // Utility routine to fork a process from the zygote.
+ NO_STACK_PROTECTOR
+ pid_t zygote::ForkCommon(JNIEnv* env, bool is_system_server,
+@@ -2574,6 +2592,8 @@ pid_t zygote::ForkCommon(JNIEnv* env, bool is_system_server,
+ 
+     // Reset the fd to the unsolicited zygote socket
+     gSystemServerSocketFd = -1;
++
++    PresizeFdTable();
+   } else if (pid == -1) {
+     ALOGE("Failed to fork child process: %s (%d)", strerror(errno), errno);
+   } else {
+-- 
+2.47.0
