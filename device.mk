@@ -97,6 +97,11 @@ PRODUCT_SOONG_NAMESPACES += \
     $(DEVICE_PATH) \
     kernel/mainline/configs
 
+# USAP pool: zygote pre-forks app processes, so the ~20 ms zygote64 fork leaves the app start path
+# (empty-activity cold start -18 ms, ABBA); 3 waiting processes, ~8 MB PSS in total.
+PRODUCT_SYSTEM_PROPERTIES += \
+    dalvik.vm.usap_pool_enabled=true
+
 # Kiosk Satellite (2026.11.38+, jxlarrea/kiosk-satellite#1646) reads ro.kiosk_satellite.legacy_renderer at its
 # first start and then uses its Legacy renderer (Skia) and Legacy WebView renderer, which run smoothest on the
 # Adreno 506. Both stay switchable in its settings. Readable by apps via sepolicy/private/property_contexts.
