@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:00:00 +0100
+Subject: [PATCH] freedreno/drm: opt-in threaded submit for msm
+
+Mesa 8416bc1c dropped the async submit thread for msm because drm/sched
+made the submit ioctl non-blocking. On Adreno 506 / Cortex-A53 the ioctl
+itself still costs ~11 % of a GL thread's cycles, and it runs under
+dev->submit_lock, which all contexts of a process share. In a WebView app
+HWUI's RenderThread and WebView's GPU thread both submit, so each waits
+for the other's kernel submit (~8 % of wall time per thread in an
+off-CPU profile of a heavy dashboard).
+
+Enable the submit thread again, opt-in with
+vendor.mesa.msm.threaded_submit=1 (Android). Fence fds and CPU access to
+busy BOs wait for the thread, as before 8416bc1c. Two things the thread
+makes visible are fixed for both modes:
+
+- A fence that backs a syncobj (semaphore) imports the submit's fence
+  fd; that fd only exists once the thread has run the ioctl, so wait for
+  the submit first (fd_fence_flush()).
+- The submit ioctl read pipe->no_implicit_sync when it ran. A later
+  submit can set that flag (in/out fence fd) while an earlier one is
+  still queued, so the earlier one would lose implicit sync. Take the
+  value when the submit is queued, under submit_lock, which is the
+  moment the synchronous path reads it.
+- The thread's cleanup drops each submit's device reference. If that
+  were the last reference, fd_device_del() would run on the submit
+  thread and destroy its own queue. Owners drain the queue
+  (fd_device_drain_submits()) while they still hold their reference:
+  fd_pipe_purge() at context destroy, which now runs before the context
+  drops its device reference, and fd_device_purge() at screen destroy.
+
+Assisted-by: LLM
+---
+ src/freedreno/drm/freedreno_device.c          | 19 +++++++++++++++
+ src/freedreno/drm/freedreno_drmif.h           |  1 +
+ src/freedreno/drm/freedreno_pipe.c            |  6 +++++
+ src/freedreno/drm/freedreno_ringbuffer_sp.c   |  2 ++
+ src/freedreno/drm/freedreno_ringbuffer_sp.h   |  6 +++++
+ src/freedreno/drm/msm/msm_device.c            | 23 +++++++++++++++++++
+ src/freedreno/drm/msm/msm_ringbuffer_sp.c     |  2 +-
+ .../drivers/freedreno/freedreno_context.c     |  5 +++-
+ .../drivers/freedreno/freedreno_fence.c       |  4 ++++
+ 9 files changed, 66 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
+index 6c64e641..afe7cdcb 100644
+--- a/src/freedreno/drm/freedreno_device.c
++++ b/src/freedreno/drm/freedreno_device.c
+@@ -162,6 +162,18 @@ fd_device_open(void)
+    return fd_device_new(fd);
+ }
+ 
++/**
++ * Wait until the submit thread (if any) has executed and cleaned up every
++ * submit queued so far. Owners of a device reference call this before they
++ * drop it, so that the last reference is never dropped by the submit thread.
++ */
++void
++fd_device_drain_submits(struct fd_device *dev)
++{
++   if (fd_device_threaded_submit(dev))
++      util_queue_finish(&dev->submit_queue);
++}
++
+ struct fd_device *
+ fd_device_ref(struct fd_device *dev)
+ {
+@@ -172,6 +184,13 @@ fd_device_ref(struct fd_device *dev)
+ void
+ fd_device_purge(struct fd_device *dev)
+ {
++   /* Let the submit thread finish (and clean up) everything queued while the
++    * caller still holds its reference: a queued submit holds a device
++    * reference too, and if the thread dropped the last one it would destroy
++    * its own queue.
++    */
++   fd_device_drain_submits(dev);
++
+    fd_bo_cache_cleanup(&dev->bo_cache, 0);
+    fd_bo_cache_cleanup(&dev->ring_cache, 0);
+ }
+diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+index 8e36c51b..e4cc07f4 100644
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -164,6 +164,7 @@ struct fd_device *fd_device_new_dup(int fd);
+ struct fd_device *fd_device_open(void);
+ struct fd_device *fd_device_ref(struct fd_device *dev);
+ void fd_device_purge(struct fd_device *dev);
++void fd_device_drain_submits(struct fd_device *dev);
+ void fd_device_del(struct fd_device *dev);
+ int fd_device_fd(struct fd_device *dev);
+ 
+diff --git a/src/freedreno/drm/freedreno_pipe.c b/src/freedreno/drm/freedreno_pipe.c
+index 53b72283..c6fdcc42 100644
+--- a/src/freedreno/drm/freedreno_pipe.c
++++ b/src/freedreno/drm/freedreno_pipe.c
+@@ -143,6 +143,12 @@ fd_pipe_purge(struct fd_pipe *pipe)
+       fd_fence_del(unflushed_fence);
+    }
+ 
++   /* The flush above only waits until the submit thread has run the ioctl;
++    * its cleanup (which drops the submit's pipe and device references) may
++    * still be pending:
++    */
++   fd_device_drain_submits(dev);
++
+    if (pipe->funcs->finish)
+       pipe->funcs->finish(pipe);
+ }
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+index 7f50fccb..cfb4cead 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -291,6 +291,8 @@ flush_deferred_submits(struct fd_device *dev)
+ 
+    struct util_queue_fence *fence = &fd_submit->out_fence->ready;
+ 
++   fd_submit->no_implicit_sync = submit->pipe->no_implicit_sync;
++
+    DEBUG_MSG("enqueue: %u", submit->fence);
+ 
+    if (fd_device_threaded_submit(submit->pipe->dev)) {
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.h b/src/freedreno/drm/freedreno_ringbuffer_sp.h
+index 27d1873d..7a516bd3 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.h
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.h
+@@ -30,6 +30,12 @@ typedef int (*flush_submit_list_fn)(struct list_head *submit_list);
+ struct fd_submit_sp {
+    struct fd_submit base;
+ 
++   /* pipe->no_implicit_sync when the submit was queued for the kernel: a
++    * later submit on the pipe must not change the policy of one that the
++    * submit thread has not executed yet.
++    */
++   bool no_implicit_sync;
++
+    DECLARE_ARRAY(struct fd_bo *, bos);
+ 
+    /* Keep a separate table of sub-alloc BOs.. the backing objects are
+diff --git a/src/freedreno/drm/msm/msm_device.c b/src/freedreno/drm/msm/msm_device.c
+index e07c0fb3..aea12e5e 100644
+--- a/src/freedreno/drm/msm/msm_device.c
++++ b/src/freedreno/drm/msm/msm_device.c
+@@ -12,6 +12,12 @@
+ 
+ #include "msm_priv.h"
+ 
++#include "util/detect_os.h"
++#include "util/u_queue.h"
++#if DETECT_OS_ANDROID
++#include <sys/system_properties.h>
++#endif
++
+ static void
+ msm_device_destroy(struct fd_device *dev)
+ {
+@@ -45,6 +51,23 @@ msm_device_new(int fd, drmVersionPtr version)
+    dev->funcs = &funcs;
+    dev->version = version->version_minor;
+ 
++#if DETECT_OS_ANDROID
++   /* Opt-in async submit thread (removed for msm upstream once drm/sched made
++    * the submit ioctl non-blocking). On slow in-order cores the ioctl itself is
++    * costly, and it runs under dev->submit_lock, which all contexts of the
++    * process share: with two GL threads (HWUI + WebView's GPU thread) one
++    * thread waits for the other's kernel submit. The thread moves the ioctl
++    * off the GL threads and out of the lock.
++    */
++   char prop[PROP_VALUE_MAX];
++   if (version->version_minor >= FD_VERSION_SOFTPIN &&
++       __system_property_get("vendor.mesa.msm.threaded_submit", prop) == 1 &&
++       prop[0] == '1') {
++      /* Short name: the thread's comm is "<process>:sq0". */
++      util_queue_init(&dev->submit_queue, "sq", 8, 1, 0, NULL);
++   }
++#endif
++
+    if (version->version_minor >= FD_VERSION_CACHED_COHERENT) {
+       struct drm_msm_gem_new new_req = {
+          .size = os_page_size,
+diff --git a/src/freedreno/drm/msm/msm_ringbuffer_sp.c b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
+index d2608a12..e3dbec48 100644
+--- a/src/freedreno/drm/msm/msm_ringbuffer_sp.c
++++ b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
+@@ -92,7 +92,7 @@ flush_submit_list(struct list_head *submit_list)
+       req.fence_fd = fd_submit->in_fence_fd;
+    }
+ 
+-   if (pipe->no_implicit_sync) {
++   if (fd_submit->no_implicit_sync) {
+       req.flags |= MSM_SUBMIT_NO_IMPLICIT;
+    }
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
+index e642299b..e7513288 100644
+--- a/src/gallium/drivers/freedreno/freedreno_context.c
++++ b/src/gallium/drivers/freedreno/freedreno_context.c
+@@ -435,9 +435,12 @@ fd_context_destroy(struct pipe_context *pctx)
+       fd_bo_del(ctx->vsc_pipe_bo[i]);
+    }
+ 
+-   fd_device_del(ctx->dev);
++   /* Purge (which drains queued submits) while the context still holds its
++    * device reference:
++    */
+    fd_pipe_purge(ctx->pipe);
+    fd_pipe_del(ctx->pipe);
++   fd_device_del(ctx->dev);
+ 
+    simple_mtx_destroy(&ctx->gmem_lock);
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
+index effc9dde..ab98c9f4 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.c
++++ b/src/gallium/drivers/freedreno/freedreno_fence.c
+@@ -369,6 +369,10 @@ DBG("fence=%p, fence->fence=%p", fence, fence->fence);
+    if (fence->syncobj) {
+       int drm_fd = fd_device_fd(fence->screen->dev);
+       assert(fence->use_fence_fd);
++      /* With the submit thread, the fence fd only exists once the submit
++       * has reached the kernel:
++       */
++      fd_fence_flush(submit_fence);
+       drmSyncobjImportSyncFile(drm_fd, fence->syncobj, submit_fence->fence_fd);
+    }
+ }
+-- 
+2.56.1
+
