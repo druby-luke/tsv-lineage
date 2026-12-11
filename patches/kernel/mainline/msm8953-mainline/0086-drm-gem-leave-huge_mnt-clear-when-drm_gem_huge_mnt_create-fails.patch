@@ -10,14 +10,13 @@ there, and drm_gem_get_huge_mnt() then hands it to
 shmem_file_setup_with_mnt() for every new GEM object. If registering the
 release action fails, drmm_add_action_or_reset() unmounts the tmpfs but
 dev->huge_mnt still points at it. The early error returns also leak the
-fs_context, and the reference from get_fs_type() is never dropped
-(fs_context_for_mount() takes its own).
+fs_context.
 
 Mount into a local variable, publish it in dev->huge_mnt only after the
 release action is registered, and pass the mount to the release action,
 which clears the pointer before unmounting. On every failure the device
-keeps using the default shmem mount. Put the fs_context and the
-filesystem type on all paths.
+keeps using the default shmem mount. Put the fs_context on all
+paths.
 
 Assisted-by: LLM
 Change-Id: I8a0c21fbdbeb9223c6044a1f2e39abfc68e38964
@@ -53,7 +52,6 @@ index b0e0e4118573..c37a257e1bfb 100644
  	if (unlikely(!type))
  		return -EOPNOTSUPP;
  	fc = fs_context_for_mount(type, SB_KERNMOUNT);
-+	put_filesystem(type);
  	if (IS_ERR(fc))
  		return PTR_ERR(fc);
  	ret = vfs_parse_fs_string(fc, "source", "tmpfs");
