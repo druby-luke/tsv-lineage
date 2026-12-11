@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 21:00:00 +0100
+Subject: [PATCH] mmc: sdhci-msm: keep the HS400 input path off at 100 MHz or less
+
+mmc_hs400_to_hs200() (HS400 re-tune) lowers the clock to the HS rate while
+the timing is still HS400 and then sends CMD6. At 100 MHz or less
+sdhci_msm_set_uhs_signaling() powers the DLL down, but
+sdhci_msm_hc_select_mode() keeps HC_SELECT_IN_HS400 and MCLK/2 selected as
+long as the timing is HS400. That input path samples through the DLL, so
+the CMD6 response is never seen: "mmc_hs400_to_hs200 failed, error -110",
+then the cache flush times out too and the block layer has to reset the
+card.
+
+Select the HS400 input path only above 100 MHz, as the DLL handling does.
+HS400 at 100 MHz or less only exists for a moment: in mmc_select_hs400()
+between setting the timing and raising the clock, and in the re-tune.
+
+Measured on msm8953 (SDCC v4, HS400 without enhanced strobe): a forced
+re-tune failed 3 of 3 times before and passes 21 of 21 with this change,
+back to HS400 at 200 MHz.
+
+---
+ drivers/mmc/host/sdhci-msm.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/mmc/host/sdhci-msm.c b/drivers/mmc/host/sdhci-msm.c
+--- a/drivers/mmc/host/sdhci-msm.c
++++ b/drivers/mmc/host/sdhci-msm.c
+@@ -915,7 +915,16 @@
+ {
+ 	struct mmc_ios ios = host->mmc->ios;
+ 
+-	if (ios.timing == MMC_TIMING_MMC_HS400 ||
++	/*
++	 * HS400 at 100 MHz or less is transient: mmc_select_hs400() sets the
++	 * timing before it raises the clock, and mmc_hs400_to_hs200() (re-tune)
++	 * lowers the clock before its first switch command, which must get a
++	 * response. sdhci_msm_set_uhs_signaling() turns the DLL off there, so
++	 * the HS400 input path, which samples through the DLL, must not stay
++	 * selected either: use the default (feedback clock) path.
++	 */
++	if ((ios.timing == MMC_TIMING_MMC_HS400 &&
++	     ios.clock > CORE_FREQ_100MHZ) ||
+ 	    host->flags & SDHCI_HS400_TUNING)
+ 		msm_hc_select_hs400(host);
+ 	else
+-- 
+2.56.1
