@@ -1,0 +1,59 @@
+From 5f5ef14f7f94d631656b3b35fa80c6bccbeb8fb0 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:38:07 +0100
+Subject: [PATCH] drm/msm: use a huge tmpfs mountpoint for GEM objects
+
+Pinning a fresh GEM object allocates its shmem pages one 4 KiB folio at a
+time. On msm8953 (A506) the first 800x2229 RGBA8 render target that HWUI
+creates for the stretch-overscroll layer costs ~12 ms of page faults on the
+RenderThread, ~8 ms of it per-page shmem allocation, which drops a frame.
+
+Use the drm_gem_huge_mnt_create() helper with "within_size", as panfrost,
+panthor, v3d and i915 do, so backing pages come as large folios where they
+fit. The old behaviour stays available with msm.transparent_hugepage=0.
+
+Change-Id: I2f70f8f02788cd04014af547b4f505b9ab62bb9e
+---
+ drivers/gpu/drm/msm/msm_drv.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+index 46bb14ad780f..9bedcaebaf90 100644
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -58,6 +58,10 @@ static bool separate_gpu_kms;
+ MODULE_PARM_DESC(separate_gpu_kms, "Use separate DRM device for the GPU (0=single DRM device for both GPU and display (default), 1=two DRM devices)");
+ module_param(separate_gpu_kms, bool, 0400);
+ 
++static bool msm_transparent_hugepage = true;
++MODULE_PARM_DESC(transparent_hugepage, "Back GEM objects with huge tmpfs pages where they fit (default: true)");
++module_param_named(transparent_hugepage, msm_transparent_hugepage, bool, 0400);
++
+ DECLARE_FAULT_ATTR(fail_gem_alloc);
+ DECLARE_FAULT_ATTR(fail_gem_iova);
+ 
+@@ -161,6 +165,21 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
+ 	if (ret)
+ 		goto err_msm_uninit;
+ 
++	/*
++	 * Like panfrost, panthor, v3d and i915: a huge tmpfs mount for the GEM
++	 * objects, so that their backing pages are allocated (and pinned) as
++	 * large folios where they fit in the object. Pinning a fresh object
++	 * then costs far fewer per-page shmem operations.
++	 */
++	if (msm_transparent_hugepage) {
++		int err = drm_gem_huge_mnt_create(ddev, "within_size");
++
++		if (drm_gem_get_huge_mnt(ddev))
++			drm_info(ddev, "Using Transparent Hugepage\n");
++		else if (err)
++			drm_warn(ddev, "Can't use Transparent Hugepage (%d)\n", err);
++	}
++
+ 	if (priv->kms_init) {
+ 		ret = msm_drm_kms_init(dev, drv);
+ 		if (ret)
+-- 
+2.56.1
+
