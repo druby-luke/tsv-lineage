@@ -24,9 +24,92 @@ makes visible are fixed for both modes:
   still queued, so the earlier one would lose implicit sync. Take the
   value when the submit is queued, under submit_lock, which is the
   moment the synchronous path reads it.
+- The thread's cleanup drops each submit's device reference. If that
+  were the last reference, fd_device_del() would run on the submit
+  thread and destroy its own queue. Owners drain the queue
+  (fd_device_drain_submits()) while they still hold their reference:
+  fd_pipe_purge() at context destroy, which now runs before the context
+  drops its device reference, and fd_device_purge() at screen destroy.
 
 Assisted-by: LLM
 ---
+ src/freedreno/drm/freedreno_device.c          | 19 +++++++++++++++
+ src/freedreno/drm/freedreno_drmif.h           |  1 +
+ src/freedreno/drm/freedreno_pipe.c            |  6 +++++
+ src/freedreno/drm/freedreno_ringbuffer_sp.c   |  2 ++
+ src/freedreno/drm/freedreno_ringbuffer_sp.h   |  6 +++++
+ src/freedreno/drm/msm/msm_device.c            | 23 +++++++++++++++++++
+ src/freedreno/drm/msm/msm_ringbuffer_sp.c     |  2 +-
+ .../drivers/freedreno/freedreno_context.c     |  5 +++-
+ .../drivers/freedreno/freedreno_fence.c       |  4 ++++
+ 9 files changed, 66 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
+index 06e18276..bcd97723 100644
+--- a/src/freedreno/drm/freedreno_device.c
++++ b/src/freedreno/drm/freedreno_device.c
+@@ -179,6 +179,18 @@ fd_device_open(void)
+    return fd_device_new(fd);
+ }
+ 
++/**
++ * Wait until the submit thread (if any) has executed and cleaned up every
++ * submit queued so far. Owners of a device reference call this before they
++ * drop it, so that the last reference is never dropped by the submit thread.
++ */
++void
++fd_device_drain_submits(struct fd_device *dev)
++{
++   if (fd_device_threaded_submit(dev))
++      util_queue_finish(&dev->submit_queue);
++}
++
+ struct fd_device *
+ fd_device_ref(struct fd_device *dev)
+ {
+@@ -189,6 +201,13 @@ fd_device_ref(struct fd_device *dev)
+ void
+ fd_device_purge(struct fd_device *dev)
+ {
++   /* Let the submit thread finish (and clean up) everything queued while the
++    * caller still holds its reference: a queued submit holds a device
++    * reference too, and if the thread dropped the last one it would destroy
++    * its own queue.
++    */
++   fd_device_drain_submits(dev);
++
+    fd_bo_cache_cleanup(&dev->bo_cache, 0);
+    fd_bo_cache_cleanup(&dev->ring_cache, 0);
+ }
+diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+index a07f7106..9a39ffdc 100644
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -165,6 +165,7 @@ struct fd_device *fd_device_new_dup(int fd);
+ struct fd_device *fd_device_open(void);
+ struct fd_device *fd_device_ref(struct fd_device *dev);
+ void fd_device_purge(struct fd_device *dev);
++void fd_device_drain_submits(struct fd_device *dev);
+ void fd_device_del(struct fd_device *dev);
+ int fd_device_fd(struct fd_device *dev);
+ 
+diff --git a/src/freedreno/drm/freedreno_pipe.c b/src/freedreno/drm/freedreno_pipe.c
+index 53b72283..c6fdcc42 100644
+--- a/src/freedreno/drm/freedreno_pipe.c
++++ b/src/freedreno/drm/freedreno_pipe.c
+@@ -143,6 +143,12 @@ fd_pipe_purge(struct fd_pipe *pipe)
+       fd_fence_del(unflushed_fence);
+    }
+ 
++   /* The flush above only waits until the submit thread has run the ioctl;
++    * its cleanup (which drops the submit's pipe and device references) may
++    * still be pending:
++    */
++   fd_device_drain_submits(dev);
++
+    if (pipe->funcs->finish)
+       pipe->funcs->finish(pipe);
+ }
 diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
 index 7f50fccb..cfb4cead 100644
 --- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
@@ -111,6 +194,24 @@ index d2608a12..e3dbec48 100644
        req.flags |= MSM_SUBMIT_NO_IMPLICIT;
     }
  
+diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
+index e642299b..e7513288 100644
+--- a/src/gallium/drivers/freedreno/freedreno_context.c
++++ b/src/gallium/drivers/freedreno/freedreno_context.c
+@@ -435,9 +435,12 @@ fd_context_destroy(struct pipe_context *pctx)
+       fd_bo_del(ctx->vsc_pipe_bo[i]);
+    }
+ 
+-   fd_device_del(ctx->dev);
++   /* Purge (which drains queued submits) while the context still holds its
++    * device reference:
++    */
+    fd_pipe_purge(ctx->pipe);
+    fd_pipe_del(ctx->pipe);
++   fd_device_del(ctx->dev);
+ 
+    simple_mtx_destroy(&ctx->gmem_lock);
+ 
 diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
 index effc9dde..ab98c9f4 100644
 --- a/src/gallium/drivers/freedreno/freedreno_fence.c
@@ -127,4 +228,5 @@ index effc9dde..ab98c9f4 100644
     }
  }
 -- 
-2.47.0
+2.56.1
+

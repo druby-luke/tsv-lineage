@@ -12,7 +12,9 @@ Read the same property from the GPU node. Each GPU owns its own
 cpu_latency_qos request, added or updated on runtime resume and removed
 only after a successful runtime suspend (if suspend fails the GPU stays
 powered, and so does the vote), and removed explicitly in
-adreno_gpu_cleanup() on unbind. Boards without the property are
+adreno_gpu_cleanup() once runtime PM is disabled there (disabling it can
+still run a pending resume, which would add the request again). The
+property is added to the GPU binding. Boards without the property are
 unchanged. The ThinkSmart View sets 200 us.
 
 Module parameter gpu_cpu_latency_us overrides the board value for
@@ -21,11 +23,29 @@ It applies from the next runtime resume.
 
 Assisted-by: LLM
 
+diff --git a/Documentation/devicetree/bindings/display/msm/gpu.yaml b/Documentation/devicetree/bindings/display/msm/gpu.yaml
+index e5efe2d35ddc..5835d685d629 100644
+--- a/Documentation/devicetree/bindings/display/msm/gpu.yaml
++++ b/Documentation/devicetree/bindings/display/msm/gpu.yaml
+@@ -129,6 +129,13 @@ properties:
+       For GMU attached devices a phandle to the GMU device that will
+       control the power for the GPU.
+ 
++  qcom,pm-qos-active-latency:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: |
++      CPU wakeup latency limit in microseconds that the driver requests while
++      the GPU is powered, so that the CPUs stay out of idle states whose exit
++      latency would delay the render threads between GPU interrupts.
++
+ required:
+   - compatible
+   - reg
 diff --git a/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts b/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
-index e04afebd23ca..53d4d9113d17 100644
+index 4829c966f0fe..b1729156b583 100644
 --- a/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
 +++ b/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
-@@ -302,6 +302,14 @@ front_cam_ep: endpoint {
+@@ -300,6 +300,14 @@ front_cam_ep: endpoint {
  	};
  };
  
@@ -116,7 +136,7 @@ index 05c77fe27e62..fe68ac155110 100644
  
  static void suspend_scheduler(struct msm_gpu *gpu)
 diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.c b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
-index 5832dc25d6bf..78ca73812c27 100644
+index 5832dc25d6bf..a5a0d606a9bb 100644
 --- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
 +++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
 @@ -1204,6 +1204,10 @@ int adreno_gpu_init(struct drm_device *drm, struct platform_device *pdev,
@@ -130,16 +150,19 @@ index 5832dc25d6bf..78ca73812c27 100644
  	adreno_gpu->chip_id = config->chip_id;
  
  	gpu->allow_relocs = config->info->family < ADRENO_6XX_GEN1;
-@@ -1261,6 +1265,9 @@ void adreno_gpu_cleanup(struct adreno_gpu *adreno_gpu)
- 	for (i = 0; i < ARRAY_SIZE(adreno_gpu->info->fw); i++)
- 		release_firmware(adreno_gpu->fw[i]);
+@@ -1266,5 +1270,12 @@ void adreno_gpu_cleanup(struct adreno_gpu *adreno_gpu)
+ 	if (priv && pm_runtime_enabled(&priv->gpu_pdev->dev))
+ 		pm_runtime_disable(&priv->gpu_pdev->dev);
  
++	/*
++	 * Only now that runtime PM is disabled: pm_runtime_disable() can still
++	 * run a pending resume, which would add the request again.
++	 */
 +	if (cpu_latency_qos_request_active(&adreno_gpu->cpu_latency_req))
 +		cpu_latency_qos_remove_request(&adreno_gpu->cpu_latency_req);
 +
- 	pm_runtime_dont_use_autosuspend(&gpu->pdev->dev);
- 
- 	if (priv && pm_runtime_enabled(&priv->gpu_pdev->dev))
+ 	msm_gpu_cleanup(&adreno_gpu->base);
+ }
 diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.h b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
 index 114a40f79ef3..925e0180e91d 100644
 --- a/drivers/gpu/drm/msm/adreno/adreno_gpu.h
