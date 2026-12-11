@@ -21,11 +21,11 @@ paths.
 Assisted-by: LLM
 Change-Id: I8a0c21fbdbeb9223c6044a1f2e39abfc68e38964
 ---
- drivers/gpu/drm/drm_gem.c | 38 ++++++++++++++++++++++++++++++--------
- 1 file changed, 30 insertions(+), 8 deletions(-)
+ drivers/gpu/drm/drm_gem.c | 37 +++++++++++++++++++++++++++++--------
+ 1 file changed, 29 insertions(+), 8 deletions(-)
 
 diff --git a/drivers/gpu/drm/drm_gem.c b/drivers/gpu/drm/drm_gem.c
-index b0e0e4118573..c37a257e1bfb 100644
+index b0e0e4118573..25caa8f4785d 100644
 --- a/drivers/gpu/drm/drm_gem.c
 +++ b/drivers/gpu/drm/drm_gem.c
 @@ -88,7 +88,10 @@
@@ -48,10 +48,7 @@ index b0e0e4118573..c37a257e1bfb 100644
  	int ret;
  
  	if (unlikely(drm_gem_get_huge_mnt(dev)))
-@@ -122,19 +126,37 @@ int drm_gem_huge_mnt_create(struct drm_device *dev, const char *value)
- 	if (unlikely(!type))
- 		return -EOPNOTSUPP;
- 	fc = fs_context_for_mount(type, SB_KERNMOUNT);
+@@ -125,16 +129,33 @@ int drm_gem_huge_mnt_create(struct drm_device *dev, const char *value)
  	if (IS_ERR(fc))
  		return PTR_ERR(fc);
  	ret = vfs_parse_fs_string(fc, "source", "tmpfs");
