@@ -1,0 +1,18 @@
+diff --git a/src/freedreno/drm/freedreno_bo_heap.c b/src/freedreno/drm/freedreno_bo_heap.c
+--- a/src/freedreno/drm/freedreno_bo_heap.c
++++ b/src/freedreno/drm/freedreno_bo_heap.c
+@@ -187,9 +187,12 @@
+ {
+    simple_mtx_lock(&heap->lock);
+    foreach_bo_safe (bo, &heap->freelist) {
+-      /* It might be nice if we could keep freelist sorted by fence # */
++      /* Skip, don't stop at, a busy slice: one whose submit was skipped by
++       * hang recovery never becomes idle, and stopping there would keep
++       * every slice freed after it out of the heap for good.
++       */
+       if (idle && !sa_idle(bo))
+-         break;
++         continue;
+       sa_release(bo);
+    }
+    simple_mtx_unlock(&heap->lock);

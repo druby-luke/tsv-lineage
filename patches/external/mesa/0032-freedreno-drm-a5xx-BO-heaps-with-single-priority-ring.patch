@@ -1,0 +1,32 @@
+diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
+--- a/src/freedreno/drm/freedreno_device.c
++++ b/src/freedreno/drm/freedreno_device.c
+@@ -114,6 +114,28 @@
+        */
+       use_heap = fd_dev_gen(&pipe->dev_id) >= 6;
+ 
++      /* a5xx is fine when the kernel exposes a single ring: every submit
++       * that references a heap slice adds its userspace fence to the slice's
++       * BO (fd_bo_add_fence in fd_submit_sp_flush), and on a5xx that fence
++       * is written with a CP_EVENT_WRITE CACHE_FLUSH_TS -- the same
++       * end-of-pipe event the kernel's own a5xx retire uses (a5xx_submit)
++       * -- so a slice is only reused after the CP has executed everything
++       * before it. All Mesa BOs on a5xx are MSM_BO_WC (a5xx has no
++       * HAS_CACHED_COHERENT quirk), so CPU refills of a reused slice go
++       * straight to memory. msm reports FD_NR_PRIORITIES as
++       * nr_rings * NR_SCHED_PRIORITIES, i.e. 3 on a single-ring kernel and
++       * 12 on 4 rings; with more than one ring a replay after the
++       * userspace fence could re-read refilled IB memory, so only enable
++       * the heaps on the single-ring value (and only if the query
++       * succeeded -- on error keep the whole-BO path).
++       */
++      if (fd_dev_gen(&pipe->dev_id) == 5) {
++         uint64_t nr_prio = 0;
++         if (fd_pipe_get_param(pipe, FD_NR_PRIORITIES, &nr_prio) == 0 &&
++             nr_prio <= 3)
++            use_heap = true;
++      }
++
+       fd_pipe_del(pipe);
+    }
+ 
