@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:30:00 +0100
+Subject: [PATCH] freedreno/a5xx: render light colour-restore batches in sysmem
+ on A506
+
+a5xx has no autotune decisions (no gmem_reason_mask), so the fallback
+picks GMEM for every batch with blending, a clear or more than five
+draws, also when the batch first has to restore its render target from
+memory. The restore loads the batch area into GMEM tile by tile and the
+resolve stores it back, so the area goes through DRAM twice even when
+the batch only draws a little on top. On the bandwidth-bound A506 that
+costs more than drawing to memory directly.
+
+Which one is cheaper depends on how much the batch writes, not on its
+draw count: about three full-target blended layers is the break-even,
+16 small draws stay far below it. So the candidates (A506 only; colour
+restore and nothing else, no clear, single-sampled, at most
+FD_A506_RESTORE_MAX_DRAWS draws, default 16, -1 = no limit, 0 = off)
+use the autotune history: the batch records its samples passed with
+the sample counter (RB_SAMPLE_COUNT_ADDR + ZPASS_DONE, as the occlusion
+query), and goes to sysmem while the average of its render target's
+last batches stays at or below FD_A506_RESTORE_MAX_SAMPLES percent of
+the target area (default 300, -1 = no limit). Without history yet it
+goes to sysmem as before. Only candidates record samples. On Android
+the options are debug.mesa.fd.a506.restore.max.draws and
+debug.mesa.fd.a506.restore.max.samples. FD_MESA_DEBUG=gmem still
+forces GMEM.
+
+Assisted-by: LLM
+---
+ src/gallium/drivers/freedreno/a5xx/fd5_gmem.c | 44 +++++++++++++++++++
+ .../drivers/freedreno/freedreno_autotune.c    | 28 ++++++++++++
+ .../drivers/freedreno/freedreno_autotune.h    |  2 +
+ .../drivers/freedreno/freedreno_gmem.c        | 31 +++++++++++++
+ 4 files changed, 105 insertions(+)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+index ee15f568..6c94fc0b 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+@@ -12,6 +12,7 @@
+ #include "util/u_memory.h"
+ #include "util/u_string.h"
+ 
++#include "freedreno_autotune.h"
+ #include "freedreno_draw.h"
+ #include "freedreno_resource.h"
+ #include "freedreno_state.h"
+@@ -394,6 +395,41 @@ emit_binning_pass(struct fd_batch *batch) assert_dt
+ }
+ 
+ /* before first tile */
++/* Samples passed for the autotune history; only batches that got a result
++ * slot (see fd_autotune_samples_passed()) record them.
++ */
++static void
++emit_samples_passed(struct fd_batch *batch, struct fd_ringbuffer *ring,
++                    bool end) assert_dt
++{
++   struct fd_autotune *at = &batch->ctx->autotune;
++   struct fd_batch_result *result = batch->autotune_result;
++
++   if (!result)
++      return;
++
++   OUT_PKT4(ring, REG_A5XX_RB_SAMPLE_COUNT_CONTROL, 1);
++   OUT_RING(ring, A5XX_RB_SAMPLE_COUNT_CONTROL_COPY);
++
++   OUT_PKT4(ring, REG_A5XX_RB_SAMPLE_COUNT_ADDR, 2);
++   if (end)
++      OUT_RELOC(ring, results_ptr(at, result[result->idx].samples_end), 0, 0);
++   else
++      OUT_RELOC(ring, results_ptr(at, result[result->idx].samples_start), 0, 0);
++
++   fd5_event_write(batch, ring, ZPASS_DONE, false);
++   fd_reset_wfi(batch);
++
++   if (!end)
++      return;
++
++   /* Tell the CPU the result slot is complete. */
++   OUT_PKT7(ring, CP_EVENT_WRITE, 4);
++   OUT_RING(ring, CP_EVENT_WRITE_0_EVENT(CACHE_FLUSH_TS));
++   OUT_RELOC(ring, results_ptr(at, fence), 0, 0);
++   OUT_RING(ring, result->fence);
++}
++
+ static void
+ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
+ {
+@@ -452,6 +488,8 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
+    /* XXX If we're in gmem mode but not doing HW binning, then after the first
+     * tile we should disable stream output (fd6_gmem.c doesn't do that either).
+     */
++
++   emit_samples_passed(batch, ring, false);
+ }
+ 
+ /* before mem2gmem */
+@@ -724,6 +762,8 @@ fd5_emit_tile_fini(struct fd_batch *batch) assert_dt
+ 
+    fd5_cache_flush(batch, ring);
+    fd5_set_render_mode(batch->ctx, ring, BYPASS);
++
++   emit_samples_passed(batch, ring, true);
+ }
+ 
+ static void
+@@ -795,6 +835,8 @@ fd5_emit_sysmem_prep(struct fd_batch *batch) assert_dt
+    emit_zs(ring, &pfb->zsbuf, NULL);
+    emit_mrt(ring, pfb->nr_cbufs, pfb->cbufs, NULL);
+    emit_msaa(ring, pfb->samples);
++
++   emit_samples_passed(batch, ring, false);
+ }
+ 
+ static void
+@@ -819,6 +861,8 @@ fd5_emit_sysmem_fini(struct fd_batch *batch) assert_dt
+       OUT_PKT4(ring, REG_A5XX_RB_RENDER_CNTL, 1);
+       OUT_RING(ring, 0);
+    }
++
++   emit_samples_passed(batch, ring, true);
+ }
+ 
+ void
+diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/drivers/freedreno/freedreno_autotune.c
+index aa8bf9af..f2294a1f 100644
+--- a/src/gallium/drivers/freedreno/freedreno_autotune.c
++++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
+@@ -152,6 +152,34 @@ fallback_use_bypass(struct fd_batch *batch)
+  * A magic 8-ball that tells the gmem code whether we should do bypass mode
+  * for moar fps.
+  */
++/**
++ * For gens that only use the history for some batches (a5xx): give the batch
++ * a result slot (the gen's gmem code then records its samples-passed) and
++ * return the average samples-passed of the earlier batches on the same
++ * render target, or -1 without history.
++ */
++int64_t
++fd_autotune_samples_passed(struct fd_autotune *at, struct fd_batch *batch)
++{
++   process_results(at);
++
++   struct fd_batch_history *history = get_history(at, batch);
++   if (!history)
++      return -1;
++
++   batch->autotune_result = get_result(at, history);
++   batch->autotune_result->cost = batch->cost;
++
++   if (!history->num_results)
++      return -1;
++
++   uint64_t total = 0;
++   list_for_each_entry (struct fd_batch_result, result, &history->results, node)
++      total += result->samples_passed;
++
++   return total / history->num_results;
++}
++
+ bool
+ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+ {
+diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.h b/src/gallium/drivers/freedreno/freedreno_autotune.h
+index a667717d..ba410524 100644
+--- a/src/gallium/drivers/freedreno/freedreno_autotune.h
++++ b/src/gallium/drivers/freedreno/freedreno_autotune.h
+@@ -156,5 +156,7 @@ void fd_autotune_fini(struct fd_autotune *at);
+ struct fd_batch;
+ bool fd_autotune_use_bypass(struct fd_autotune *at,
+                             struct fd_batch *batch) assert_dt;
++int64_t fd_autotune_samples_passed(struct fd_autotune *at,
++                                   struct fd_batch *batch) assert_dt;
+ 
+ #endif /* FREEDRENO_AUTOTUNE_H */
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index cb547236..87049875 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -709,6 +709,13 @@ flush_ring(struct fd_batch *batch)
+    }
+ }
+ 
++/* 0 = off, -1 = no draw limit (debug.mesa.fd.a506.restore.max.draws on Android) */
++DEBUG_GET_ONCE_NUM_OPTION(a506_restore_max_draws, "FD_A506_RESTORE_MAX_DRAWS", 16)
++/* Samples the render target's earlier batches wrote, in percent of the target
++ * area; -1 = no limit (debug.mesa.fd.a506.restore.max.samples on Android)
++ */
++DEBUG_GET_ONCE_NUM_OPTION(a506_restore_max_samples, "FD_A506_RESTORE_MAX_SAMPLES", 300)
++
+ void
+ fd_gmem_render_tiles(struct fd_batch *batch)
+ {
+@@ -745,6 +752,30 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+       }
+    }
+ 
++   /* A506: a batch that has to restore its colour target moves that area
++    * through memory twice in GMEM mode (restore + resolve). Rendering it
++    * directly is cheaper while the batch writes little: about three
++    * full-target layers is where GMEM wins. The draw count does not show
++    * that (16 small draws and 16 full-target ones look the same), so the
++    * decision uses the samples this render target's earlier batches wrote.
++    * Batches that clear, or restore depth/stencil, keep the existing choice.
++    */
++   if (!sysmem && ctx->emit_sysmem_prep && ctx->screen->gpu_id == 506 &&
++       (batch->restore & FD_BUFFER_COLOR) &&
++       !(batch->restore & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) &&
++       !batch->cleared && pfb->samples <= 1 && !FD_DBG(GMEM)) {
++      int64_t max_draws = debug_get_option_a506_restore_max_draws();
++      if (max_draws < 0 || batch->num_draws <= max_draws) {
++         int64_t samples = fd_autotune_samples_passed(&ctx->autotune, batch);
++         int64_t max_samples = debug_get_option_a506_restore_max_samples();
++         uint64_t area = (uint64_t)pfb->width * pfb->height;
++
++         if (samples < 0 || max_samples < 0 ||
++             (uint64_t)samples * 100 <= (uint64_t)max_samples * area)
++            sysmem = true;
++      }
++   }
++
+    if (FD_DBG(SYSMEM))
+       sysmem = true;
+ 
+-- 
+2.56.1
+
