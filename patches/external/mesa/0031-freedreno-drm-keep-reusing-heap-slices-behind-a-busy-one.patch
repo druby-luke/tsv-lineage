@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 04:00:00 +0100
+Subject: [PATCH 31/31] freedreno/drm: keep reusing heap slices behind a busy one
+
+heap_clean() walks the freelist in the order slices were freed and stops
+at the first one that is still busy. A slice can stay busy forever: if
+hang recovery skips the submit that last used it, that submit never
+writes its userspace fence, and when its context is destroyed no later
+submit on the same pipe moves the fence past it. Every slice freed after
+it is then never released either, so each new allocation takes fresh
+space and the heap grows block by block until it is full.
+
+Skip busy entries instead of stopping. The freelist is short (it holds
+only slices still in flight), and the order across pipes was never
+sorted by fence anyway.
+
+Reproduced on Adreno 506 with one slice forced to stay busy: a stress
+test that keeps reallocating command streams went from 1 to 128 heap
+blocks (512 MiB) within 5 s; with this change it stays at 1 block and
+renders the same pixels.
+
+Assisted-by: LLM
+---
+--- a/src/freedreno/drm/freedreno_bo_heap.c
++++ b/src/freedreno/drm/freedreno_bo_heap.c
+@@ -187,9 +187,12 @@
+ {
+    simple_mtx_lock(&heap->lock);
+    foreach_bo_safe (bo, &heap->freelist) {
+-      /* It might be nice if we could keep freelist sorted by fence # */
++      /* Skip, don't stop at, a busy slice: one whose submit was skipped by
++       * hang recovery never becomes idle, and stopping there would keep
++       * every slice freed after it out of the heap for good.
++       */
+       if (idle && !sa_idle(bo))
+-         break;
++         continue;
+       sa_release(bo);
+    }
+    simple_mtx_unlock(&heap->lock);
+-- 
+2.47.0
