@@ -1,15 +1,28 @@
-From be5a91b216bf3b4785ceff47c7537888908eaf21 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: druby-luke <11366524+druby-luke@users.noreply.github.com>
-Date: Sat, 12 Dec 2026 08:52:51 +0000
-Subject: [PATCH] Settings: startup profile for build-time speed-profile with
- an app image
+Date: Sat, 12 Dec 2026 10:00:00 +0100
+Subject: [PATCH] Settings: startup profile for a build-time app image
 
-Without a profile Soong preopts Settings as verify (no compiled code,
-no app image). The listing was recorded on a ThinkSmart View from cold
-starts and scrolling the main page.
+Settings ships no profile, so Soong preopts it with the default filter
+(quicken, which ART treats as verify): no compiled code and no app image
+until background dexopt has collected a runtime profile.
 
+Add a text startup profile and set it as dex_preopt.profile. Settings is
+then preopted speed-profile with a prebuilt Settings.art.
+
+The listing was recorded on a ThinkSmart View (Lenovo CD-18781Y) from
+cold starts of the main page:
+  cmd package dump-profiles --dump-classes-and-methods com.android.settings
+It matches Settings 43296e92: all 7182 entries resolve against the built
+dex. Entries that stop matching after a Settings update are dropped
+silently by profman (the build stays green, the gain shrinks towards
+verify, never below it); refresh with the same command. Check:
+  profman --dump-classes-and-methods --profile-file=<dexpreopt>/profile.prof \
+          --apk=<dex-withres-aligned>/Settings.jar | wc -l
+Cost: about 1.7 MB on /system (odex + art).
+
+Base-commit: 43296e92
 Assisted-by: LLM
-Change-Id: Ib012034e303c25a924f236c7bc22b049a88a58d5
 ---
  Android.bp       |    4 +
  startup.prof.txt | 7182 ++++++++++++++++++++++++++++++++++++++++++++++

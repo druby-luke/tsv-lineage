@@ -191,8 +191,8 @@ PRODUCT_VENDOR_PROPERTIES += \
 include $(DEVICE_PATH)/config/firmware-files.mk
 
 # Faster app starts on the Cortex-A53 cores: compile system_server fully at build time, and fully compile
-# apps that are installed later (e.g. Home Assistant, Kiosk Satellite). Settings stays speed-profile so it
-# gets an app image: cold start 46 ms faster than fully compiled without one (ABBA, 2026-12-12).
+# apps that are installed later (e.g. Home Assistant, Kiosk Satellite). Settings is preopted speed-profile
+# from its startup profile (packages/apps/Settings patch), which gives it an app image.
 PRODUCT_SYSTEM_SERVER_COMPILER_FILTER := speed
 PRODUCT_SYSTEM_PROPERTIES += pm.dexopt.install=speed
 
