@@ -141,6 +141,11 @@ PRODUCT_VENDOR_PROPERTIES += \
 PRODUCT_VENDOR_PROPERTIES += \
     vendor.mesa.egl.max.samples=0
 
+# Freedreno submit thread on msm (Mesa 0028): the GEM_SUBMIT ioctl leaves the GL threads and
+# dev->submit_lock, so HWUI and WebView's GPU thread stop waiting on each other's submits.
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.mesa.msm.threaded_submit=1
+
 PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.iio.accel.name=BMA253_Accelerometer \
     ro.vendor.iio.accel.vendor=Bosch \
