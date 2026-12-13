@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "T.J. Mercier" <tjmercier@google.com>
+Date: Sun, 13 Dec 2026 23:20:51 +0100
+Subject: [PATCH 4/4] mm: memcontrol: fix NULL pointer deref and UAF from
+ high_work_func() on dying memcg
+
+Cherry-picked from torvalds/linux dd94d8c7660a60dbfcd425e0d10120de6d02a7bd
+(upstream v7.4-rc6, Cc stable); adapted to 7.3 line offsets (manual hunks,
+no semantic change).
+---
+ mm/memcontrol.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index 856a7d075..369aa1262 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -2407,7 +2407,10 @@ static void high_work_func(struct work_struct *work)
+ 	struct mem_cgroup *memcg;
+ 
+ 	memcg = container_of(work, struct mem_cgroup, high_work);
++	if (!css_tryget_online(&memcg->css))
++		return;
+ 	reclaim_high(memcg, MEMCG_CHARGE_BATCH, GFP_KERNEL);
++	css_put(&memcg->css);
+ }
+ 
+ /*
+@@ -4353,6 +4356,8 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
+ 
+ 	page_counter_set_min(&memcg->memory, 0);
+ 	page_counter_set_low(&memcg->memory, 0);
++	page_counter_set_high(&memcg->memory, PAGE_COUNTER_MAX);
++	page_counter_set_high(&memcg->swap, PAGE_COUNTER_MAX);
+ 
+ 	zswap_memcg_offline_cleanup(memcg);
+ 
+-- 
+2.56.1
+
