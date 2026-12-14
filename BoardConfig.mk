@@ -103,7 +103,6 @@ BOARD_VENDOR_KERNEL_MODULES_LOAD := \
     i2c-qcom-cci.ko \
     s5kc505a.ko \
     qcom-camss.ko \
-    ath10k_sdio.ko \
     hci_uart.ko
 
 BOARD_RECOVERY_KERNEL_MODULES_LOAD := \

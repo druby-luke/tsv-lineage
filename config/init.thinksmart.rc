@@ -51,6 +51,18 @@ on post-fs-data
     write /sys/devices/platform/i2c-sensors/i2c-0/0-0051/iio:device0/in_proximity_oversampling_ratio 2
     write /sys/devices/platform/i2c-sensors/i2c-0/0-0051/iio:device0/in_proximity_integration_time 0.000768
 
+# wb-13: load ath10k_sdio only after firmware mounts complete. On the first boot after a
+# clean install that trigger fires at ~99 s (APEX decompression); probing at post-fs (~6 s)
+# leaves the chip powered-idle for ~93 s waiting on missing cal files, and the first SDIO
+# access then fails with -110 ("could not probe fw"). See docs/findings/wb13-ath10k-firstboot-fixdesign.md.
+on firmware_mounts_complete
+    start vendor_load_ath10k_sdio
+
+service vendor_load_ath10k_sdio /vendor/bin/modprobe -s -d /vendor/lib/modules ath10k_sdio
+    class core
+    oneshot
+    seclabel u:r:vendor_modprobe:s0
+
 # Reduce frequency churn on the shared CPU policy without pinning its clock.
 on property:sys.boot_completed=1
     write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 5000
