@@ -1,0 +1,52 @@
+From a1533b521bb39daab3f9702bb324f78070daa867 Mon Sep 17 00:00:00 2001
+From: tsv-builder <builder@localhost>
+Date: Mon, 14 Dec 2026 01:02:43 +0100
+Subject: [PATCH] drm/msm/adreno: fix invalid drvdata typecast in
+ adreno_remove()
+
+adreno_remove() decided between component_del() and msm_gpu_remove() based on
+platform_get_drvdata(pdev) interpreted as a struct msm_drm_private *, but
+msm_gpu_init() overwrites the GPU pdev's drvdata with an adreno_smmu_priv
+pointer. Unbinding the GPU while rendering oopsed in msm_drm_uninit() <-
+msm_gpu_remove() before adreno_gpu_cleanup() runs (seen on 7.3, reported in
+salaman/tsv-lineage#30 review; upstream master has the same bug).
+
+Mirror the adreno_probe() condition instead, so remove() always undoes what
+probe() did. Adapted from upstream v2 1/8 (Akhil P Oommen, freedreno
+2026-10-30, R-b Dmitry Baryshkov): the post-7.3 helpers
+msm_separate_gpu_kms_components()/adreno_has_gpu() do not exist in 7.3, so
+use the probe's own of_device_is_compatible("amd,imageon") ||
+msm_gpu_no_components() check.
+
+Upstream status 2026-12-14: reviewed but not merged.
+
+Signed-off-by: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Assisted-by: LLM
+---
+ drivers/gpu/drm/msm/adreno/adreno_device.c | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+index 05c77fe27..d5ae24ede 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -280,12 +280,11 @@ static int adreno_probe(struct platform_device *pdev)
+ 
+ static void adreno_remove(struct platform_device *pdev)
+ {
+-	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+-
+-	if (priv->kms_init)
+-		component_del(&pdev->dev, &a3xx_ops);
+-	else
++	if (of_device_is_compatible(pdev->dev.of_node, "amd,imageon") ||
++	    msm_gpu_no_components())
+ 		msm_gpu_remove(pdev, &a3xx_ops);
++	else
++		component_del(&pdev->dev, &a3xx_ops);
+ }
+ 
+ static void adreno_shutdown(struct platform_device *pdev)
+-- 
+2.56.1
+
