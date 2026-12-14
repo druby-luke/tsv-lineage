@@ -117,5 +117,10 @@ RECOVERY_KERNEL_MODULES := $(BOARD_RECOVERY_KERNEL_MODULES_LOAD)
 TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/config/fstab.thinksmart
 TARGET_RECOVERY_DENSITY := hdpi
 DEVICE_MANIFEST_FILE := $(DEVICE_PATH)/config/manifest.xml
+# wb-14: composer3 is provided by the APEX (TARGET_DRM_HWCOMPOSER_INSIDE_APEX=true), so the vendor
+# manifest fragment hwc3-drm-upstream.xml must NOT be installed - it conflicts with the apex
+# fragment (Conflicting FqInstance IComposer/default @4) and breaks `m otapackage`
+# ("No such device: No device manifest file from device or from update package").
+SOONG_CONFIG_drm_hwcomposer_upstream_include_vintf_fragments := false
 BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy
 SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/private
