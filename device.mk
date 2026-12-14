@@ -156,8 +156,9 @@ PRODUCT_VENDOR_PROPERTIES += \
     vendor.mesa.egl.max.samples=0
 
 # Freedreno BO sub-allocation heaps on a5xx (Mesa 0027): fewer BOs per submit.
+# wb-06 (card #6): heaps OFF by default for the settle A/B vs build79 (heaps-on).
 PRODUCT_VENDOR_PROPERTIES += \
-    vendor.mesa.a5xx.bo_heap=1
+    vendor.mesa.a5xx.bo_heap=0
 
 # Freedreno submit thread on msm (Mesa 0028): the GEM_SUBMIT ioctl leaves the GL threads and
 # dev->submit_lock, so HWUI and WebView's GPU thread stop waiting on each other's submits.
