@@ -92,10 +92,8 @@ The first boot after a clean install or an update takes longer than later boots
 unpacks APEX modules and compiles apps. Background compilation continues for a
 few minutes after the UI appears.
 
-After a clean install, Wi-Fi occasionally does not come up on that first boot:
-the slow first boot delays the firmware mounts, and the Wi-Fi chip's probe can
-then time out. Settings shows Wi-Fi off and it cannot be switched on. Reboot
-once; later boots are not affected.
+Wi-Fi has occasionally failed to come up on the first boot after a clean
+install. If Settings shows Wi-Fi off and it cannot be switched on, reboot once.
 
 ## Readback and preserved partitions
 

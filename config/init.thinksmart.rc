@@ -47,6 +47,10 @@ on post-fs-data
     write /sys/devices/platform/i2c-sensors/i2c-0/0-0051/iio:device0/in_proximity_oversampling_ratio 2
     write /sys/devices/platform/i2c-sensors/i2c-0/0-0051/iio:device0/in_proximity_integration_time 0.000768
 
+on early-boot
+    # Start probing after firmware_mounts_complete so missing calibration files fail promptly.
+    exec u:r:vendor_modprobe:s0 root system -- /vendor/bin/modprobe -s -d /vendor/lib/modules ath10k_sdio
+
 # Reduce frequency churn on the shared CPU policy without pinning its clock.
 on property:sys.boot_completed=1
     write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 5000

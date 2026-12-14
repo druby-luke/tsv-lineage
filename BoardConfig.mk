@@ -72,6 +72,7 @@ TARGET_KERNEL_ADDITIONAL_FLAGS := LLVM=1
 TARGET_KERNEL_DTB := qcom/apq8053-lenovo-cd-18781y.dtb
 TARGET_DTB_LIST_WILDCARD := qcom/apq8053-lenovo-cd-18781y
 TARGET_AUTO_COLLECT_KERNEL_MODULE_DEPS := true
+# Keep the WLAN dependencies early; init.thinksmart.rc loads ath10k_sdio separately.
 BOARD_VENDOR_KERNEL_MODULES_LOAD := \
     qcom-pon.ko \
     rtc-pm8xxx.ko \
@@ -102,7 +103,7 @@ BOARD_VENDOR_KERNEL_MODULES_LOAD := \
     i2c-qcom-cci.ko \
     s5kc505a.ko \
     qcom-camss.ko \
-    ath10k_sdio.ko \
+    ath10k_core.ko \
     hci_uart.ko
 
 BOARD_RECOVERY_KERNEL_MODULES_LOAD := \
