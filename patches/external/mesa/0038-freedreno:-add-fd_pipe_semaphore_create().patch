@@ -1,0 +1,76 @@
+From c338e6ab93896a062f866d2d6dcb166a33062c3b Mon Sep 17 00:00:00 2001
+From: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Date: Sat, 28 Nov 2026 00:24:25 +0530
+Subject: [PATCH] freedreno: add fd_pipe_semaphore_create()
+
+Add an implementation of pipe_screen::semaphore_create.  It creates an
+unsignalled DRM syncobj and wraps it in a fence with no context, so the
+fence looks like one imported from a syncobj through create_fence_fd().
+
+Signal, wait and fd export then go through the existing syncobj paths
+that GL EXT_semaphore already uses.  The hook is not plugged into the
+screen yet.
+
+Signed-off-by: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Assisted-by: LLM
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46991>
+---
+ .../drivers/freedreno/freedreno_fence.c       | 29 +++++++++++++++++++
+ .../drivers/freedreno/freedreno_fence.h       |  1 +
+ 2 files changed, 30 insertions(+)
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
+index 5e10597434a..acdd136b362 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.c
++++ b/src/gallium/drivers/freedreno/freedreno_fence.c
+@@ -344,6 +344,35 @@ fd_pipe_fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *fenc
+    return os_dupfd_cloexec(fence->fence->fence_fd);
+ }
+ 
++struct pipe_fence_handle *
++fd_pipe_semaphore_create(struct pipe_screen *pscreen)
++{
++   struct fd_screen *screen = fd_screen(pscreen);
++   int drm_fd = fd_device_fd(screen->dev);
++   struct pipe_fence_handle *fence;
++   uint32_t syncobj;
++
++   assert(screen->has_syncobj);
++
++   /* The syncobj starts out unsignalled.  fence_server_signal() gives it a
++    * payload, and fence_server_sync() resets it again, like for a syncobj
++    * imported through create_fence_fd().  Nothing is flushed or waited on
++    * here, as required by the pipe_screen interface.
++    */
++   if (drmSyncobjCreate(drm_fd, 0, &syncobj))
++      return NULL;
++
++   fence = fence_alloc(screen, NULL);
++   if (!fence) {
++      drmSyncobjDestroy(drm_fd, syncobj);
++      return NULL;
++   }
++
++   fence->syncobj = syncobj;
++
++   return fence;
++}
++
+ bool
+ fd_pipe_fence_is_fd(struct pipe_fence_handle *fence)
+ {
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.h b/src/gallium/drivers/freedreno/freedreno_fence.h
+index 108b279a6c6..1ba0d8f7dc2 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.h
++++ b/src/gallium/drivers/freedreno/freedreno_fence.h
+@@ -86,6 +86,7 @@ void fd_pipe_fence_server_signal(struct pipe_context *ctx,
+ int fd_pipe_fence_get_fd(struct pipe_screen *pscreen,
+                          struct pipe_fence_handle *pfence);
+ bool fd_pipe_fence_is_fd(struct pipe_fence_handle *fence);
++struct pipe_fence_handle *fd_pipe_semaphore_create(struct pipe_screen *pscreen);
+ 
+ struct fd_batch;
+ struct pipe_fence_handle *fd_pipe_fence_create(struct fd_batch *batch);
+-- 
+2.43.0
+

@@ -1,0 +1,56 @@
+From 066050b411f36dda27c0dee23b0d7fe8e0a154b3 Mon Sep 17 00:00:00 2001
+From: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Date: Sat, 28 Nov 2026 00:23:19 +0530
+Subject: [PATCH] freedreno: only use fence->ctx in fd_pipe_fence_get_fd when
+ needed
+
+fd_pipe_fence_get_fd() always computed &fence->ctx->tc->base to pass to
+fence_flush(), but fence->ctx is only valid while the fence is unflushed.
+For a fence that outlives its context this read freed memory, and it
+only gave NULL without TC because tc's base sits at offset 0.
+
+fence_flush() only needs the context for an unflushed fence that has a
+tc_token, so only look at fence->ctx in that case.
+
+Signed-off-by: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Assisted-by: LLM
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46991>
+---
+ src/gallium/drivers/freedreno/freedreno_fence.c | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
+index ab98c9f4614..5c70ba91ea9 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.c
++++ b/src/gallium/drivers/freedreno/freedreno_fence.c
+@@ -308,17 +308,22 @@ fd_pipe_fence_server_signal(struct pipe_context *pctx,
+ int
+ fd_pipe_fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *fence)
+ {
++   struct pipe_context *pctx = NULL;
++
+    MESA_TRACE_FUNC();
+ 
+    /* We don't expect deferred flush to be combined with fence-fd: */
+    assert(!fence->last_fence);
+ 
+-
+-   /* NOTE: in the deferred fence case, the pctx we want is the threaded-ctx
+-    * but if TC is not used, this will be null.  Which is fine, we won't call
+-    * threaded_context_flush() in that case
++   /* NOTE: in the deferred fence case, the pctx we want is the threaded-ctx.
++    * fence_flush() only uses it to call threaded_context_flush() on an
++    * unflushed fence with a tc_token.  fence->ctx can already be freed once
++    * the fence is flushed, so only look at it when it is actually needed.
+     */
+-   fence_flush(&fence->ctx->tc->base, fence, OS_TIMEOUT_INFINITE);
++   if (!fence->flushed && fence->tc_token)
++      pctx = &fence->ctx->tc->base;
++
++   fence_flush(pctx, fence, OS_TIMEOUT_INFINITE);
+    assert(fence->use_fence_fd);
+    assert(fence->fence);
+    return os_dupfd_cloexec(fence->fence->fence_fd);
+-- 
+2.43.0
+

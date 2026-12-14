@@ -1,0 +1,60 @@
+From 2ed6e5f09b54afe98e6d41eff4d3f51fb6c3dbd3 Mon Sep 17 00:00:00 2001
+From: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Date: Sat, 28 Nov 2026 00:23:38 +0530
+Subject: [PATCH] freedreno: split the allocation out of fence_create()
+
+Move the allocation and the common field setup of pipe_fence_handle
+into a new fence_alloc() helper.  fence_create() keeps the batch,
+syncobj and fence fd handling.
+
+This prepares for creating a fence from the screen, where there is no
+batch and no fd to import.  fd_pipe_fence_set_batch() now runs after
+pipe and screen are set, which it does not depend on.
+
+Signed-off-by: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Assisted-by: LLM
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46991>
+---
+ src/gallium/drivers/freedreno/freedreno_fence.c | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
+index 5c70ba91ea9..c949fdd12b6 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.c
++++ b/src/gallium/drivers/freedreno/freedreno_fence.c
+@@ -155,8 +155,7 @@ fd_pipe_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
+ }
+ 
+ static struct pipe_fence_handle *
+-fence_create(struct fd_context *ctx, struct fd_batch *batch, int fence_fd,
+-             int syncobj)
++fence_alloc(struct fd_context *ctx)
+ {
+    struct pipe_fence_handle *fence;
+ 
+@@ -168,9 +167,21 @@ fence_create(struct fd_context *ctx, struct fd_batch *batch, int fence_fd,
+    util_queue_fence_init(&fence->ready);
+ 
+    fence->ctx = ctx;
+-   fd_pipe_fence_set_batch(fence, batch);
+    fence->pipe = fd_pipe_ref(ctx->pipe);
+    fence->screen = ctx->screen;
++
++   return fence;
++}
++
++static struct pipe_fence_handle *
++fence_create(struct fd_context *ctx, struct fd_batch *batch, int fence_fd,
++             int syncobj)
++{
++   struct pipe_fence_handle *fence = fence_alloc(ctx);
++   if (!fence)
++      return NULL;
++
++   fd_pipe_fence_set_batch(fence, batch);
+    fence->syncobj = syncobj;
+ 
+    if (fence_fd != -1) {
+-- 
+2.43.0
+

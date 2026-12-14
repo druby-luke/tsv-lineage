@@ -1,0 +1,77 @@
+From df44b9b03bd95aa0e1f18449446d395fe97284d1 Mon Sep 17 00:00:00 2001
+From: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Date: Sat, 28 Nov 2026 00:23:56 +0530
+Subject: [PATCH] freedreno: allow fences that have no context
+
+Let fence_alloc() take the screen and an optional context.  Without a
+context the fence takes a reference on the screen's pipe instead of
+ctx->pipe.
+
+fence->pipe is needed for the fence's whole lifetime, since
+fd_fence_destroy() drops it and fence_set_fd() creates the fd_fence
+for an imported sync_file on it.  The screen's pipe lives as long as
+the screen and never submits anything, so it is fine for that.
+
+Signed-off-by: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Assisted-by: LLM
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46991>
+---
+ src/gallium/drivers/freedreno/freedreno_fence.c | 12 ++++++++----
+ src/gallium/drivers/freedreno/freedreno_fence.h |  3 +++
+ 2 files changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
+index c949fdd12b6..5e10597434a 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.c
++++ b/src/gallium/drivers/freedreno/freedreno_fence.c
+@@ -154,8 +154,12 @@ fd_pipe_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
+    return true;
+ }
+ 
++/* ctx may be NULL for fences created from the screen.  Such a fence holds a
++ * reference to the screen's pipe instead, which is only used to create the
++ * fd_fence that wraps an imported sync_file fd.
++ */
+ static struct pipe_fence_handle *
+-fence_alloc(struct fd_context *ctx)
++fence_alloc(struct fd_screen *screen, struct fd_context *ctx)
+ {
+    struct pipe_fence_handle *fence;
+ 
+@@ -167,8 +171,8 @@ fence_alloc(struct fd_context *ctx)
+    util_queue_fence_init(&fence->ready);
+ 
+    fence->ctx = ctx;
+-   fence->pipe = fd_pipe_ref(ctx->pipe);
+-   fence->screen = ctx->screen;
++   fence->pipe = fd_pipe_ref(ctx ? ctx->pipe : screen->pipe);
++   fence->screen = screen;
+ 
+    return fence;
+ }
+@@ -177,7 +181,7 @@ static struct pipe_fence_handle *
+ fence_create(struct fd_context *ctx, struct fd_batch *batch, int fence_fd,
+              int syncobj)
+ {
+-   struct pipe_fence_handle *fence = fence_alloc(ctx);
++   struct pipe_fence_handle *fence = fence_alloc(ctx->screen, ctx);
+    if (!fence)
+       return NULL;
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.h b/src/gallium/drivers/freedreno/freedreno_fence.h
+index 7d4d9a48f45..108b279a6c6 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.h
++++ b/src/gallium/drivers/freedreno/freedreno_fence.h
+@@ -54,6 +54,9 @@ struct pipe_fence_handle {
+    /* Note that a fence can outlive the ctx, so we can only assume this is a
+     * valid ptr for unflushed fences.  However we hold a reference to the
+     * fence->pipe so that is safe to use after flushing.
++    *
++    * Fences created from the screen have a NULL ctx, and fence->pipe is
++    * the screen's pipe.
+     */
+    struct fd_context *ctx;
+    struct fd_pipe *pipe;
+-- 
+2.43.0
+

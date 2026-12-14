@@ -1,0 +1,66 @@
+From 4706f77773ad3557a3868c94ba75aafc1de623d4 Mon Sep 17 00:00:00 2001
+From: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Date: Sat, 28 Nov 2026 00:31:18 +0530
+Subject: [PATCH] freedreno: check the BO size of imported buffers
+
+fd_resource_from_handle() never checked that an imported buffer fits in
+its BO.  rusticl checks this for cl_arm_import_memory, but the
+cl_khr_external_memory path passes the size the application asked for
+straight through, so a dma-buf smaller than the CL buffer would be
+accepted and the GPU could access past the end of the BO.
+
+fd6 already did this check for textures at the end of its
+layout_resource_for_handle().  Move it into fd_resource_from_handle()
+so that it covers buffers as well.  The a2xx-a5xx handle layout does not
+fill in layout.size, so their texture imports behave as before.
+
+Signed-off-by: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Assisted-by: LLM
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46991>
+---
+ src/gallium/drivers/freedreno/a6xx/fd6_resource.cc |  7 -------
+ src/gallium/drivers/freedreno/freedreno_resource.c | 10 +++++++++-
+ 2 files changed, 9 insertions(+), 8 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+index 8f9c8c48870..b1f56ca608e 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+@@ -298,13 +298,6 @@ layout_resource_for_handle(struct fd_resource *rsc, struct winsys_handle *handle
+       return false;
+    }
+ 
+-   if (rsc->layout.size > fd_bo_size(rsc->bo)) {
+-      if (FD_DBG(LAYOUT))
+-         mesa_loge("invalid size (%" PRIu64 " vs %u) for: %" PRSC_FMT, rsc->layout.size,
+-                   fd_bo_size(rsc->bo), PRSC_ARGS(prsc));
+-      return false;
+-   }
+-
+    return true;
+ }
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index a73121fa807..8a77e5241f6 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -1654,7 +1654,15 @@ fd_resource_from_handle(struct pipe_screen *pscreen,
+       goto fail;
+    }
+ 
+-   if (rsc->layout.pitch0 != handle->stride) {
++   /* Make sure the whole resource is backed by the imported BO: */
++   if (rsc->layout.size > fd_bo_size(bo)) {
++      if (FD_DBG(LAYOUT))
++         mesa_loge("invalid size (%" PRIu64 " vs %u) for: %" PRSC_FMT,
++                   rsc->layout.size, fd_bo_size(bo), PRSC_ARGS(tmpl));
++      goto fail;
++   }
++
++   if (tmpl->target != PIPE_BUFFER && rsc->layout.pitch0 != handle->stride) {
+       if (FD_DBG(LAYOUT))
+          mesa_loge("invalid pitch (%u vs %u) for: %" PRSC_FMT, rsc->layout.pitch0,
+                    handle->stride, PRSC_ARGS(tmpl));
+-- 
+2.43.0
+

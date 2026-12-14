@@ -1,0 +1,50 @@
+From 8a62e910ff10b8f9f8d7b0392c2f4d6313624c9e Mon Sep 17 00:00:00 2001
+From: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Date: Sat, 28 Nov 2026 01:01:25 +0530
+Subject: [PATCH] freedreno: don't hand out a semaphore as the context's last
+ fence
+
+fd_pipe_fence_server_signal() attaches a syncobj fence to the batch it
+flushes, so batch_flush() also stored it as ctx->last_fence.  The next
+flush without new work then returned the semaphore itself as a regular
+fence.  The next signal re-arms that fence, which sets fence->batch
+again and frees fence->fence while the caller may still be waiting.
+
+rusticl waits on flush fences from a separate thread, and a tight
+signal/wait loop between two queues hit assert(!fence->batch) in
+fence_flush() or hung.  Drop last_fence for syncobj fences instead, so
+the next flush creates a fence of its own.
+
+Signed-off-by: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Assisted-by: LLM
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46991>
+---
+ src/gallium/drivers/freedreno/freedreno_batch.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.c b/src/gallium/drivers/freedreno/freedreno_batch.c
+index 22172e576cc..93467564116 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch.c
+@@ -386,8 +386,16 @@ batch_flush(struct fd_batch *batch, bool last_batch)
+    if (last_batch && !batch->fence)
+       batch->fence = fd_pipe_fence_create(batch);
+ 
+-   if (batch->fence)
+-      fd_pipe_fence_ref(&batch->ctx->last_fence, batch->fence);
++   /* A syncobj fence is a semaphore, which gets signalled and waited on
++    * again later.  It must not be handed out by a later fd_context_flush()
++    * as a regular fence, which could be waited on from another thread while
++    * the semaphore is re-signalled.  So let the next flush create a fence of
++    * its own instead.
++    */
++   if (batch->fence) {
++      fd_pipe_fence_ref(&batch->ctx->last_fence,
++                        batch->fence->syncobj ? NULL : batch->fence);
++   }
+ 
+    fd_gmem_render_tiles(batch);
+ 
+-- 
+2.43.0
+
