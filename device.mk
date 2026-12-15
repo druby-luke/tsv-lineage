@@ -48,7 +48,9 @@ PRODUCT_PACKAGES += \
     fstab.thinksmart.ramdisk \
     init.thinksmart.rc \
     init.recovery.thinksmart.rc \
+    ThinkSmartSettings \
     thinksmart_fluence_listener \
+    tsv-buttons \
     thinksmart_gpu_watchdog \
     watchdogd \
     watchdogd.recovery
@@ -99,8 +101,19 @@ PRODUCT_SOONG_NAMESPACES += \
 
 # USAP pool: zygote pre-forks app processes, so the ~20 ms zygote64 fork leaves the app start path
 # (empty-activity cold start -18 ms, ABBA); 3 waiting processes, ~8 MB PSS in total.
+# SurfaceFlinger work durations instead of offsets: app 21 ms / SF 11 ms (default 16.7 / 15.7): the
+# entry frames of the first fling after a cold start miss the app budget less often
+# (dropped vsyncs per first fling 2.0 -> 1.25, scroll-start latency 66 -> 61 ms, ABBA).
 PRODUCT_SYSTEM_PROPERTIES += \
-    dalvik.vm.usap_pool_enabled=true
+    dalvik.vm.usap_pool_enabled=true \
+    debug.sf.use_phase_offsets_as_durations=1 \
+    debug.sf.late.app.duration=21000000 \
+    debug.sf.late.sf.duration=11000000
+
+# Gralloc5 mapper preloaded in zygote (frameworks/native patch 0001): saves ~9 ms of library
+# loading per app start (EGL preload on RenderThread). Must match the allocator's mapper suffix.
+PRODUCT_SYSTEM_PROPERTIES += \
+    ro.ui.gralloc5_mapper_suffix=minigbm_upstream
 
 # Kiosk Satellite (2026.11.38+, jxlarrea/kiosk-satellite#1646) reads ro.kiosk_satellite.legacy_renderer at its
 # first start and then uses its Legacy renderer (Skia) and Legacy WebView renderer, which run smoothest on the
@@ -115,6 +128,7 @@ PRODUCT_SYSTEM_PROPERTIES += \
 PRODUCT_VENDOR_PROPERTIES += \
     persist.vendor.thinksmart.fluence.enabled=true \
     ro.hardware.camera=libcamera \
+    ro.surface_flinger.supports_background_blur=0 \
     ro.vendor.qcom.soc.enable_modem_services=0 \
     vendor.powerhal.disp.idle_support=0 \
     vendor.powerhal.interaction.min=1000 \
@@ -140,6 +154,10 @@ PRODUCT_VENDOR_PROPERTIES += \
 # setprop debug.mesa.egl.max.samples 4 (debug. wins over vendor.), restart the app.
 PRODUCT_VENDOR_PROPERTIES += \
     vendor.mesa.egl.max.samples=0
+
+# Freedreno BO sub-allocation heaps on a5xx (Mesa 0027): fewer BOs per submit.
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.mesa.a5xx.bo_heap=1
 
 # Freedreno submit thread on msm (Mesa 0028): the GEM_SUBMIT ioctl leaves the GL threads and
 # dev->submit_lock, so HWUI and WebView's GPU thread stop waiting on each other's submits.
@@ -171,3 +189,12 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.iio.proximity.quirks=no-event,no-trig
 
 include $(DEVICE_PATH)/config/firmware-files.mk
+
+# Faster app starts on the Cortex-A53 cores: compile system_server fully at build time, and fully compile
+# apps that are installed later (e.g. Home Assistant, Kiosk Satellite). Settings is preopted speed-profile
+# from its startup profile (packages/apps/Settings patch), which gives it an app image.
+PRODUCT_SYSTEM_SERVER_COMPILER_FILTER := speed
+PRODUCT_SYSTEM_PROPERTIES += pm.dexopt.install=speed
+
+# Camera app (the mini tablet config leaves it out); camera works through libcamera.
+PRODUCT_PACKAGES += Aperture

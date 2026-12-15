@@ -1,0 +1,27 @@
+// ThinkSmart settings: button actions and performance mode pages, injected into Settings > System,
+// plus a quick settings tile for performance mode.
+android_app {
+    name: "ThinkSmartSettings",
+    srcs: ["src/**/*.java"],
+    resource_dirs: ["res"],
+    certificate: "platform",
+    platform_apis: true,
+    privileged: true,
+    system_ext_specific: true,
+    // No OTA server exists for this unofficial build; the updater only does failed checks.
+    overrides: ["Updater"],
+    required: ["init.tsvsettings.rc"],
+    static_libs: [
+        "androidx.preference_preference",
+        "SettingsLibCollapsingToolbarBaseActivity",
+        "SettingsLibMainSwitchPreference",
+        "SettingsLibSettingsTheme",
+    ],
+}
+
+prebuilt_etc {
+    name: "init.tsvsettings.rc",
+    src: "init.tsvsettings.rc",
+    sub_dir: "init",
+    system_ext_specific: true,
+}

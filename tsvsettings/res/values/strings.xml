@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ThinkSmart settings</string>
+    <string name="buttons_title">ThinkSmart buttons</string>
+    <string name="buttons_summary">What the mic-mute button and camera slider do with the screen</string>
+    <string name="mute_title">Mic-mute button</string>
+    <string name="slider_title">Camera privacy slider</string>
+    <string name="note_title">Note</string>
+    <string name="note_summary">The mic-mute button always mutes the microphones in hardware as well, whatever you choose here.</string>
+    <string name="perf_title">Performance</string>
+    <string name="perf_summary">CPU kept at its top clock for a snappier interface</string>
+    <string name="perf_switch_title">Performance mode</string>
+    <string name="perf_info_title">What it does</string>
+    <string name="perf_info_summary">Keeps the CPU at its top clock instead of scaling it with the load, so the interface reacts without waiting for the clock to ramp up. Uses about the same power while a dashboard is open.</string>
+    <string name="perf_tile_label">Performance</string>
+    <string name="perf_tile_on">On</string>
+    <string name="perf_tile_off">Off</string>
+    <string-array name="action_entries">
+        <item>Turn screen on / off</item>
+        <item>Only turn screen on</item>
+        <item>Only turn screen off</item>
+        <item>Do nothing</item>
+    </string-array>
+    <string-array name="action_values" translatable="false">
+        <item>power</item>
+        <item>wake</item>
+        <item>sleep</item>
+        <item>none</item>
+    </string-array>
+    <string name="swraster_title">Heavy dashboards: draw web pages on the CPU</string>
+    <string name="swraster_summary">Lets WebView draw pages with several CPU cores instead of one GPU thread. Heavy dashboards (many cards, blur, shadows) get about 20 % more frames; simple pages get slightly fewer. Applies to all web views; restart the dashboard app after changing it.</string>
+</resources>

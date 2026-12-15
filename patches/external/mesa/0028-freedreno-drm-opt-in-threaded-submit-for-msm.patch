@@ -45,10 +45,10 @@ Assisted-by: LLM
  9 files changed, 66 insertions(+), 2 deletions(-)
 
 diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
-index 6c64e641..afe7cdcb 100644
+index 06e18276..bcd97723 100644
 --- a/src/freedreno/drm/freedreno_device.c
 +++ b/src/freedreno/drm/freedreno_device.c
-@@ -162,6 +162,18 @@ fd_device_open(void)
+@@ -179,6 +179,18 @@ fd_device_open(void)
     return fd_device_new(fd);
  }
  
@@ -67,7 +67,7 @@ index 6c64e641..afe7cdcb 100644
  struct fd_device *
  fd_device_ref(struct fd_device *dev)
  {
-@@ -172,6 +184,13 @@ fd_device_ref(struct fd_device *dev)
+@@ -189,6 +201,13 @@ fd_device_ref(struct fd_device *dev)
  void
  fd_device_purge(struct fd_device *dev)
  {
@@ -82,10 +82,10 @@ index 6c64e641..afe7cdcb 100644
     fd_bo_cache_cleanup(&dev->ring_cache, 0);
  }
 diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
-index 8e36c51b..e4cc07f4 100644
+index a07f7106..9a39ffdc 100644
 --- a/src/freedreno/drm/freedreno_drmif.h
 +++ b/src/freedreno/drm/freedreno_drmif.h
-@@ -164,6 +164,7 @@ struct fd_device *fd_device_new_dup(int fd);
+@@ -165,6 +165,7 @@ struct fd_device *fd_device_new_dup(int fd);
  struct fd_device *fd_device_open(void);
  struct fd_device *fd_device_ref(struct fd_device *dev);
  void fd_device_purge(struct fd_device *dev);

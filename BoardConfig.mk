@@ -45,6 +45,7 @@ BOARD_KERNEL_CMDLINE := \
     androidboot.verifiedbootstate=orange \
     panic=10 \
     reboot=warm \
+    pstore.compress=none \
     lk2nd.pass-simplefb=relocate,autorefresh
 
 THINKSMART_BOOT_CONSOLE ?= false
@@ -120,3 +121,4 @@ TARGET_RECOVERY_DENSITY := hdpi
 DEVICE_MANIFEST_FILE := $(DEVICE_PATH)/config/manifest.xml
 BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy
 SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/private
+SYSTEM_EXT_PUBLIC_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/public

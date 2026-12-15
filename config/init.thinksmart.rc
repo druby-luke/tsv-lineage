@@ -34,6 +34,10 @@ on property:persist.sys.zram_enabled=1
     swapon_all /vendor/etc/fstab.thinksmart
 
 on fs
+    # BFQ so the blkio background group / ioprio from the task profiles take effect (report F4);
+    # slice_idle 0: no idling between requests, as usual for flash storage.
+    write /sys/block/mmcblk0/queue/scheduler bfq
+    write /sys/block/mmcblk0/queue/iosched/slice_idle 0
     mount_all /vendor/etc/fstab.thinksmart --early
 
 on late-fs
@@ -53,6 +57,19 @@ on early-boot
 
 # Reduce frequency churn on the shared CPU policy without pinning its clock.
 on property:sys.boot_completed=1
+    write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 5000
+
+# Performance mode (ThinkSmart settings > Performance, quick settings tile). ThinkSmartSettings writes
+# persist.sys.tsv.perf_mode; its system_ext init.tsvsettings.rc mirrors it into vendor.tsv.perf_mode.
+# Off (default): schedutil. On: performance governor (cores stay at 1804.8 MHz, no ramp-up).
+# No overclock: a 2016 MHz OPP was tried (build54); cpufreq and the clock tree showed 2016 MHz but the
+# cycle counter stayed at 1.78 GHz while the CPR voltage rose, so it only cost power.
+# Switching back to schedutil recreates its tunables, so rate_limit_us is written again.
+on property:sys.boot_completed=1 && property:vendor.tsv.perf_mode=1
+    write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor performance
+
+on property:sys.boot_completed=1 && property:vendor.tsv.perf_mode=0
+    write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor schedutil
     write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 5000
 
 # Adreno 506: use Mesa GMEM tiling instead of the qcom-common "sysmem" quirk.

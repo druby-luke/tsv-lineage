@@ -1,0 +1,39 @@
+From 5acf2c12b36d529449f4fcb5ae9a4c58d80cb557 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 09:15:14 +0000
+Subject: [PATCH] handheld_system: drop the print apps (thinksmart kiosk build)
+
+BuiltInPrintService, PrintRecommendationService and PrintSpooler. The
+device does not declare android.software.print, so nothing can print
+and the apps are only installed weight.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: Ia033503fa247c2cfd2a43b2cf8996e681bba7897
+---
+ target/product/handheld_system.mk | 3 ---
+ 1 file changed, 3 deletions(-)
+
+diff --git a/target/product/handheld_system.mk b/target/product/handheld_system.mk
+index 6bd76e6582..c823006ccf 100644
+--- a/target/product/handheld_system.mk
++++ b/target/product/handheld_system.mk
+@@ -39,7 +39,6 @@ PRODUCT_PACKAGES += \
+     BlockedNumberProvider \
+     BluetoothMidiService \
+     BookmarkProvider \
+-    BuiltInPrintService \
+     CalendarProvider \
+     cameraserver \
+     CameraExtensionsProxy \
+@@ -62,8 +61,6 @@ PRODUCT_PACKAGES += \
+     MusicFX \
+     PacProcessor \
+     preinstalled-packages-platform-handheld-system.xml \
+-    PrintRecommendationService \
+-    PrintSpooler \
+     PrivateSpace \
+     ProxyHandler \
+     screenrecord \
+-- 
+2.43.0
+

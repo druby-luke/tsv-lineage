@@ -12,6 +12,8 @@
 /mnt/vendor/persist-overlayfs-(upperdir|workdir)(/.*)? u:object_r:vendor_thinksmart_persist_file:s0
 
 /vendor/bin/hw/android\.hardware\.health-service\.thinksmart u:object_r:hal_health_default_exec:s0
+
+/vendor/bin/tsv-buttons u:object_r:tsv_buttons_exec:s0
 /vendor/bin/thinksmart_gpu_watchdog u:object_r:vendor_thinksmart_gpu_watchdog_exec:s0
 /vendor/bin/thinksmart_fluence_listener u:object_r:vendor_thinksmart_fluence_exec:s0
 /vendor/firmware/thinksmart/fluence(/.*)? u:object_r:vendor_thinksmart_fluence_file:s0
