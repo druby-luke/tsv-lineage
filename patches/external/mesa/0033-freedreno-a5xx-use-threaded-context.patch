@@ -19,11 +19,11 @@ spins.
 Adreno 506 (ThinkSmart View, Android 17), the image with this series
 against the same image running the previous driver, 4 ABBA rounds:
 a WebView Home Assistant dashboard whose RenderThread is CPU-bound
-gains 17 % app fps (13.1 -> 15.3); WebGL-heavy +2.8 %, the web,
-WebGL, list, animation, canvas and layer scenes within 1 %, cold app
-starts within the run-to-run spread. A threaded SurfaceFlinger context
-changes the dashboard by -1.2 % (within noise) and costs about 3.5 MiB
-PSS.
+gains 35 % app fps (12.6 -> 17.1) and WebGL 19 % (41.8 -> 49.6); the
+web, list, animation, canvas, layer and WebGL-heavy scenes stay within
+2 %, cold app starts within the run-to-run spread. With BO heaps on the
+dashboard gain is 17 %. A threaded SurfaceFlinger context changes the
+dashboard by -1.2 % (within noise) and costs about 3.5 MiB PSS.
 
 Assisted-by: LLM
 ---
