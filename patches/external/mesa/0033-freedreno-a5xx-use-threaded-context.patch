@@ -16,9 +16,13 @@ destroyed unflushed": a TC async flush replaces the batch's pre-created
 fence, and without that fix every such flush leaks a batch until the
 batch cache spins.
 
-Adreno 506 (ThinkSmart View, Android 17): a WebView Home Assistant
-dashboard whose RenderThread is CPU-bound gains about 16 % app fps
-(4 ABBA rounds on a built image); vsync-capped scenes do not change.
+Adreno 506 (ThinkSmart View, Android 17), the image with this series
+against the same image running the previous driver, 4 ABBA rounds:
+a WebView Home Assistant dashboard whose RenderThread is CPU-bound
+gains 17 % app fps (13.1 -> 15.3); web, WebGL, list, animation, canvas
+and layer scenes and cold app starts stay within about 1 %. A threaded
+SurfaceFlinger context neither gains nor loses frame rate there but
+costs about 3.5 MiB PSS.
 
 Assisted-by: LLM
 ---
