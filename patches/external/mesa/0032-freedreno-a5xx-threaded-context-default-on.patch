@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:30:00 +0100
+Subject: [PATCH] freedreno/a5xx: threaded context, default on (debug.mesa.fd5.tc)
+
+Run every a5xx GL context through u_threaded_context, so command-stream
+encoding moves to a per-context driver thread. On Adreno 506 the heavy
+WebView dashboard is RenderThread-bound; with TC on it gains +16.8 %
+mean app fps (4 ABBA rounds, bind-mount test driver, card #48), while
+vsync-capped scenes do not move.
+
+debug.mesa.fd5.tc selects it per process: unset/1 = on (default),
+0 = off, apps = all but surfaceflinger, sf = surfaceflinger only.
+
+Two prerequisites for TC on a5xx:
+- caps.prefer_real_buffer_in_constbuf0, which u_threaded_context asserts
+  (set on a6xx only before).
+- fd_fence_destroy() drops fence->batch. A TC async flush replaces
+  batch->fence with its pre-created fence; the old fence still holds a
+  batch reference, so every flushed batch leaked one reference until the
+  batch cache filled and alloc_batch_locked() spun (SystemUI ANR).
+
+Test image for card #54 (image-level A/B); not yet reviewed for upstream.
+---
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.c b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+index 3fda7cb5320..0e225fde72c 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_context.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+@@ -7,6 +7,9 @@
+  */
+ 
+ #include "freedreno_query_acc.h"
++#include "util/log.h"
++#include "util/os_misc.h"
++#include "util/u_process.h"
+ 
+ #include "fd5_blend.h"
+ #include "fd5_blitter.h"
+@@ -96,5 +99,18 @@ fd5_context_create(struct pipe_screen *pscreen, void *priv,
+    fd5_ctx->border_color_uploader =
+       u_upload_create(pctx, 4096, 0, PIPE_USAGE_STREAM, 0);
+ 
+-   return pctx;
++   /* threaded context on a5xx (debug.mesa.fd5.tc: 1 default, 0 off, apps = all but SF, sf = SF only) */
++   /* copy: os_get_option returns a shared buffer that util_get_process_name reuses */
++   char tc_buf[16] = "";
++   const char *opt = os_get_option("FD5_TC");
++   if (opt)
++      snprintf(tc_buf, sizeof(tc_buf), "%s", opt);
++   const char *tc = (opt && opt[0]) ? tc_buf : "1";
++   const char *proc = util_get_process_name();
++   bool is_sf = proc && !strcmp(proc, "surfaceflinger");
++   if (!strcmp(tc, "0") ||
++       (!strcmp(tc, "apps") && is_sf) || (!strcmp(tc, "sf") && !is_sf))
++      return pctx;
++   mesa_logi("fd5: threaded context on (%s, %s)", tc, proc ? proc : "?");
++   return fd_context_init_tc(pctx, flags);
+ }
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
+index ab98c9f4614..e88004ef1fd 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.c
++++ b/src/gallium/drivers/freedreno/freedreno_fence.c
+@@ -102,6 +102,9 @@ fd_fence_destroy(struct pipe_fence_handle *fence)
+ {
+    fd_pipe_fence_ref(&fence->last_fence, NULL);
+ 
++   /* a fence replaced as batch->fence by a TC async flush can still hold a batch reference */
++   fd_batch_reference(&fence->batch, NULL);
++
+    tc_unflushed_batch_token_reference(&fence->tc_token, NULL);
+ 
+    if (fence->syncobj)
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index ff34e38c67b..df93861f013 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -386,7 +386,7 @@ fd_init_screen_caps(struct fd_screen *screen)
+    /* this is probably not totally correct.. but it's a start: */
+ 
+    /* Supported features (boolean caps). */
+-   if (is_a6xx(screen)) {
++   if (is_a6xx(screen) || is_a5xx(screen)) {
+       /* Direct upload is slightly faster without TC, and indirect causes
+        * regression on at least a3xx.
+        */
+--
+2.47.0
