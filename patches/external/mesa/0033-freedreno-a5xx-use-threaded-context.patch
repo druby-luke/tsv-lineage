@@ -6,23 +6,24 @@ Subject: [PATCH] freedreno/a5xx: use threaded context
 Wrap a5xx contexts in u_threaded_context, as a6xx does, so command
 stream encoding runs on a per-context driver thread instead of the
 application's GL thread. GALLIUM_THREAD=0 (debug.mesa.gallium.thread=0
-on Android) turns it off.
+on Android) turns the threading off; the constbuf0 cap below stays.
 
-u_threaded_context requires PIPE_CAP prefer_real_buffer_in_constbuf0,
-so set it for a5xx as well.
+u_threaded_context requires the prefer_real_buffer_in_constbuf0 screen
+cap, so set it for a5xx as well.
 
-Depends on "freedreno: drop the batch reference of a fence that is
-destroyed unflushed": a TC async flush replaces the batch's pre-created
-fence, and without that fix every such flush leaks a batch until the
-batch cache spins.
+Depends on "freedreno: drop the batch reference of a replaced batch
+fence": a TC async flush replaces the batch's pre-created fence, and
+without that fix every such flush leaks a batch until the batch cache
+spins.
 
 Adreno 506 (ThinkSmart View, Android 17), the image with this series
 against the same image running the previous driver, 4 ABBA rounds:
 a WebView Home Assistant dashboard whose RenderThread is CPU-bound
-gains 17 % app fps (13.1 -> 15.3); web, WebGL, list, animation, canvas
-and layer scenes and cold app starts stay within about 1 %. A threaded
-SurfaceFlinger context neither gains nor loses frame rate there but
-costs about 3.5 MiB PSS.
+gains 17 % app fps (13.1 -> 15.3); WebGL-heavy +2.8 %, the web,
+WebGL, list, animation, canvas and layer scenes within 1 %, cold app
+starts within the run-to-run spread. A threaded SurfaceFlinger context
+changes the dashboard by -1.2 % (within noise) and costs about 3.5 MiB
+PSS.
 
 Assisted-by: LLM
 ---
