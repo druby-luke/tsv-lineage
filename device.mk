@@ -155,9 +155,12 @@ PRODUCT_VENDOR_PROPERTIES += \
 PRODUCT_VENDOR_PROPERTIES += \
     vendor.mesa.egl.max.samples=0
 
-# Freedreno BO sub-allocation heaps on a5xx (Mesa 0027): fewer BOs per submit.
+# Freedreno BO sub-allocation heaps on a5xx (Mesa 0027): off. With the threaded context of
+# Mesa 0033 on, heaps cost more than they save (same image, 4 ABBA rounds: heaps off
+# dashboard +8.8 %, WebGL +24.2 %, WebGL-heavy +6.0 %). Without TC heaps were +4.9 %.
+# To compare: setprop vendor.mesa.a5xx.bo_heap 1, restart the framework.
 PRODUCT_VENDOR_PROPERTIES += \
-    vendor.mesa.a5xx.bo_heap=1
+    vendor.mesa.a5xx.bo_heap=0
 
 # Freedreno submit thread on msm (Mesa 0028): the GEM_SUBMIT ioctl leaves the GL threads and
 # dev->submit_lock, so HWUI and WebView's GPU thread stop waiting on each other's submits.
