@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 13:30:00 +0100
+Subject: [PATCH] surfaceflinger: optionally keep hardware vsync on (debug.sf.pin_hw_vsync)
+
+Once the VSyncPredictor is trained, SurfaceFlinger disables hardware vsync
+after every accepted sample and delivers vsync from the software model. On
+msm8953 a mid-fling ~117 ms present gap (7-9 missed vsyncs) happens on that
+software path; the resync timeouts that would re-enable hardware vsync
+(750 ms / 200 ms) never fire inside it.
+
+debug.sf.pin_hw_vsync=1 (read once per process) skips the routine disables
+(disallow == false: accepted sample, present fence, kernel idle timer) so
+vsync stays interrupt-driven while the display is on. Power off and doze
+(disallow == true) still disable it. Default off: no behaviour change.
+
+Test patch for perf-backlog/44 (workbench card #19).
+---
+diff --git a/services/surfaceflinger/Scheduler/VsyncSchedule.cpp b/services/surfaceflinger/Scheduler/VsyncSchedule.cpp
+index 8d10f9e0f3..caff71d4e7 100644
+--- a/services/surfaceflinger/Scheduler/VsyncSchedule.cpp
++++ b/services/surfaceflinger/Scheduler/VsyncSchedule.cpp
+@@ -16,6 +16,7 @@
+ 
+ #define ATRACE_TAG ATRACE_TAG_GRAPHICS
+ 
++#include <android-base/properties.h>
+ #include <common/FlagManager.h>
+ 
+ #include <common/trace.h>
+@@ -200,8 +201,17 @@ void VsyncSchedule::enableHardwareVsyncLocked() {
+     }
+ }
+ 
++// debug.sf.pin_hw_vsync=1 keeps HW vsync on while the display is on: the routine disables after an
++// accepted sample, a present fence or the kernel idle timer (disallow == false) are skipped, so vsync
++// stays interrupt-driven. Power off / doze (disallow == true) still disables it. Read once per process.
++static bool pinHwVsync() {
++    static const bool pin = android::base::GetBoolProperty("debug.sf.pin_hw_vsync", false);
++    return pin;
++}
++
+ void VsyncSchedule::disableHardwareVsync(bool disallow) {
+     SFTRACE_CALL();
++    if (!disallow && pinHwVsync()) return;
+     std::lock_guard<std::mutex> lock(mHwVsyncLock);
+     switch (mHwVsyncState) {
+         case HwVsyncState::Enabled:
+--
+2.47.0
