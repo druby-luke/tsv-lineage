@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:00:00 +0100
+Subject: [PATCH] freedreno: do not export A506 internal UBWC targets with
+ threaded context
+
+An internal A506 UBWC render target has to be exported linear, so the
+modifier query and the export (fd_resource_get_param/get_handle)
+linearize it on the screen's auxiliary context, from the EGL caller's
+thread. With threaded context that is unsafe: the shadow blit flushes
+every batch that uses the resource, including a threaded context's
+batch, from a thread that is not that context's driver thread (also
+when the caller owns the context), and it swaps the BO while the driver
+thread may still be executing queued work on the resource. Neither the
+auxiliary context nor the caller can synchronize with that driver
+thread. A debug build trips the driver-thread assertion on the first
+export query of an image whose source has a pending draw.
+
+Once a threaded context has been created, refuse the modifier, stride
+and offset queries and the export of such a resource, without changing
+it. A one-way screen flag records that: fd_context_init_tc sets it when
+threaded_context_create really returned a threaded context, under the
+auxiliary context lock, and the linearizing paths check it again under
+that lock, so an export that is linearizing finishes before the first
+threaded context can record anything. The resource stays
+compressed and usable. eglExportDMABUFImageQueryMESA then returns
+EGL_TRUE with DRM_FORMAT_MOD_INVALID, and eglExportDMABUFImageMESA
+fails without handing out an fd (with the egl_dri2 change of the
+internal UBWC patch). Without threaded context nothing changes.
+
+In practice this turns the export of internal render targets off
+wherever threaded context is on: every Android process that renders
+with GL (HWUI, RenderEngine) creates one. Nothing in the Android stack
+uses that path: libEGL does not advertise EGL_MESA_image_dma_buf_export,
+and gralloc/AHB and gbm buffers are allocated shared, so they never get
+internal UBWC and still export. debug.mesa.gallium.thread=0 restores the
+linearizing export.
+
+Linearizing earlier, in flush_resource when the EGLImage is created,
+was measured and rejected: EGLImages are created for in-process sharing
+far more often than they are exported (during two minutes of dashboard
+and UI scenes about 600 linearizations ran there, almost all in the
+WebView process), and each would
+lose UBWC for good (-3.6 % fps on a WebView dashboard).
+
+Assisted-by: LLM
+---
+ .../drivers/freedreno/freedreno_context.c     |  8 +++
+ .../drivers/freedreno/freedreno_resource.c    | 62 +++++++++++++++----
+ .../drivers/freedreno/freedreno_screen.h      |  6 ++
+ 3 files changed, 64 insertions(+), 12 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
+index d2477d09570..76300836328 100644
+--- a/src/gallium/drivers/freedreno/freedreno_context.c
++++ b/src/gallium/drivers/freedreno/freedreno_context.c
+@@ -779,6 +779,14 @@ fd_context_init_tc(struct pipe_context *pctx, unsigned flags)
+       threaded_context_init_bytes_mapped_limit((struct threaded_context *)tc, 16);
+       ((struct threaded_context *)tc)->bytes_replaced_limit =
+          ((struct threaded_context *)tc)->bytes_mapped_limit / 4;
++
++      /* Under the aux context lock, so that an export that is linearizing
++       * on the aux context finishes before the first threaded context can
++       * record anything (see fd_resource_get_handle()).
++       */
++      simple_mtx_lock(&ctx->screen->aux_ctx_lock);
++      p_atomic_set(&ctx->screen->has_threaded_ctx, true);
++      simple_mtx_unlock(&ctx->screen->aux_ctx_lock);
+    }
+ 
+    return tc;
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index a73121fa807..615b464d6a6 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -699,6 +699,29 @@ flush_resource(struct fd_context *ctx, struct fd_resource *rsc,
+    }
+ }
+ 
++/* An internal A506 UBWC render target: a5xx shader images and importers
++ * expect the linear layout, so it has to be linearized before export.
++ */
++static bool
++a506_internal_ubwc_pending(struct fd_screen *screen, struct fd_resource *rsc)
++{
++   return rsc->b.b.target != PIPE_BUFFER && !rsc->b.is_shared &&
++          screen->supports_a506_ubwc && rsc->layout.ubwc_layer_size;
++}
++
++/* The export path linearizes on the auxiliary context, from the thread that
++ * asks for the handle.  Once a threaded context exists, the shadow blit can
++ * flush a threaded context's batch from a thread that is not its driver
++ * thread (also when the caller owns that context), and swap the BO while the
++ * driver thread may still execute queued work on the resource.  Neither the
++ * auxiliary context nor the caller can synchronize with that.
++ */
++static bool
++a506_has_threaded_ctx(struct fd_screen *screen)
++{
++   return p_atomic_read(&screen->has_threaded_ctx);
++}
++
+ static void
+ fd_flush_resource(struct pipe_context *pctx, struct pipe_resource *prsc)
+    in_dt
+@@ -1125,19 +1148,25 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
+     * the transition fails, fail the export cleanly: do NOT mark the resource
+     * shared and do NOT hand out the still-compressed BO under linear
+     * metadata.  Already-imported UBWC buffers keep their modifier, as before.
++    * With threaded context the layout cannot be changed from here, so the
++    * export fails (see a506_has_threaded_ctx()).
+     */
+-   if (prsc->target != PIPE_BUFFER && !rsc->b.is_shared &&
+-       fd_screen(pscreen)->supports_a506_ubwc &&
+-       rsc->layout.ubwc_layer_size) {
++   if (a506_internal_ubwc_pending(fd_screen(pscreen), rsc)) {
++      if (a506_has_threaded_ctx(fd_screen(pscreen))) {
++         mesa_logw_once("a5xx: not exporting a UBWC render target with "
++                        "threaded context");
++         return false;
++      }
+       struct fd_context *actx = fd_screen_aux_context_get(pscreen);
+       /* re-check under the aux lock: a concurrent query/export may have
+-       * linearized the resource already (serialized, not incorrect) */
+-      bool ok = true;
+-      if (rsc->layout.ubwc_layer_size)
++       * linearized the resource already (serialized, not incorrect), and the
++       * first threaded context may have been created meanwhile */
++      bool ok = !a506_has_threaded_ctx(fd_screen(pscreen));
++      if (ok && rsc->layout.ubwc_layer_size)
+          ok = fd_resource_uncompress(actx, rsc, true);
+       fd_screen_aux_context_put(pscreen);
+       if (!ok) {
+-         debug_warning("a5xx: failed to linearize internal UBWC image for export");
++         mesa_logw("a5xx: internal UBWC image not linearized, not exported");
+          return false;
+       }
+    }
+@@ -1203,6 +1232,17 @@ fd_resource_get_param(struct pipe_screen *pscreen,
+ {
+    struct fd_resource *rsc = fd_resource(util_resource_at_index(prsc, plane));
+ 
++   /* An internal A506 UBWC render target that cannot be exported with
++    * threaded context (see fd_resource_get_handle()) has no exported layout
++    * to describe.
++    */
++   if ((param == PIPE_RESOURCE_PARAM_STRIDE ||
++        param == PIPE_RESOURCE_PARAM_OFFSET ||
++        param == PIPE_RESOURCE_PARAM_MODIFIER) &&
++       a506_internal_ubwc_pending(fd_screen(pscreen), rsc) &&
++       a506_has_threaded_ctx(fd_screen(pscreen)))
++      return false;
++
+    switch (param) {
+    case PIPE_RESOURCE_PARAM_STRIDE:
+       *value = fd_resource_pitch(rsc, 0);
+@@ -1227,16 +1267,14 @@ fd_resource_get_param(struct pipe_screen *pscreen,
+        * compressed metadata.  If the transition fails the query fails too:
+        * exporting would fail as well.
+        */
+-      if (prsc->target != PIPE_BUFFER && !rsc->b.is_shared &&
+-          fd_screen(pscreen)->supports_a506_ubwc &&
+-          rsc->layout.ubwc_layer_size) {
++      if (a506_internal_ubwc_pending(fd_screen(pscreen), rsc)) {
+          struct fd_context *actx = fd_screen_aux_context_get(pscreen);
+          /* re-check under the aux lock: a concurrent query/export may have
+           * linearized the resource already (serialized, not incorrect).
+           * fd_resource_get_param is not assert_dt, so take the access cap
+           * explicitly for the analysis (runtime exclusion is the aux lock). */
+-         bool ok = true;
+-         if (rsc->layout.ubwc_layer_size) {
++         bool ok = !a506_has_threaded_ctx(fd_screen(pscreen));
++         if (ok && rsc->layout.ubwc_layer_size) {
+             fd_context_access_begin(actx);
+             ok = fd_resource_uncompress(actx, rsc, true);
+             fd_context_access_end(actx);
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.h b/src/gallium/drivers/freedreno/freedreno_screen.h
+index 46b7041604e..413651f622e 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.h
++++ b/src/gallium/drivers/freedreno/freedreno_screen.h
+@@ -66,6 +66,12 @@ struct fd_screen {
+    uint32_t highest_bank_bit;
+    bool supports_a506_ubwc;
+ 
++   /* Set (never cleared, under aux_ctx_lock) once a context got a threaded
++    * context: from then on a driver thread may be recording into any
++    * resource.
++    */
++   bool has_threaded_ctx;
++
+    const struct fd_dev_id *dev_id;
+    uint8_t gen;      /* GPU (major) generation */
+    uint32_t gpu_id;  /* 220, 305, etc */
+-- 
+2.43.0
+

@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:00:00 +0100
+Subject: [PATCH] freedreno/a5xx: build sampler view descriptors on the
+ driver thread
+
+fd5_sampler_view_create() baked the resource layout (pitch, offset,
+array pitch, UBWC flag bits) into the view's texture constants. The
+layout can change after the view exists: an internal A506 UBWC render
+target is linearized when it is bound as a shader image (a5xx images
+have no UBWC). A view created before that kept the compressed layout,
+and sampling through it after the image use read the linear buffer
+with UBWC metadata (all-zero texels on A506).
+
+With threaded context the window is wider: create_sampler_view runs on
+the application thread while the linearization of an earlier image
+bind may still be queued on the driver thread, so even a view created
+after the image use can see the old layout.
+
+Build the texture constants in fd5_sampler_view_update() from
+emit_textures() on the driver thread, and rebuild them when the
+resource's seqno changed since the view was built (as a6xx does with
+rsc_seqno). The layout change already marks bound textures dirty
+through rebind_resource(), so the state is re-emitted.
+
+On Adreno 506: sample a UBWC render target, use it as an image, sample
+it again through the same view: before, 65536 of 65536 pixels wrong
+with and without threaded context; with threaded context and the
+first sample queued right after the image use, 20 of 20 iterations
+wrong. After: all correct, with and without threaded context; an
+assert-enabled build across the framework showed no assertion.
+
+Assisted-by: LLM
+---
+ src/gallium/drivers/freedreno/a5xx/fd5_emit.c | 10 +++--
+ .../drivers/freedreno/a5xx/fd5_texture.c      | 42 ++++++++++++++-----
+ .../drivers/freedreno/a5xx/fd5_texture.h      |  9 ++++
+ 3 files changed, 48 insertions(+), 13 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+index 52cb2279dca..7856989aa90 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+@@ -359,9 +359,13 @@ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       OUT_RING(ring, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
+       for (i = 0; i < tex->num_textures; i++) {
+          static const struct fd5_pipe_sampler_view dummy_view = {};
+-         const struct fd5_pipe_sampler_view *view =
+-            tex->textures[i] ? fd5_pipe_sampler_view(tex->textures[i])
+-                             : &dummy_view;
++         const struct fd5_pipe_sampler_view *view = &dummy_view;
++         if (tex->textures[i]) {
++            struct fd5_pipe_sampler_view *so =
++               fd5_pipe_sampler_view(tex->textures[i]);
++            fd5_sampler_view_update(so);
++            view = so;
++         }
+          enum a5xx_tile_mode tile_mode = TILE5_LINEAR;
+ 
+          if (view->base.texture)
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_texture.c b/src/gallium/drivers/freedreno/a5xx/fd5_texture.c
+index f1baab21b59..15bea431c13 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_texture.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_texture.c
+@@ -112,24 +112,48 @@ fd5_sampler_view_create(struct pipe_context *pctx, struct pipe_resource *prsc,
+                         const struct pipe_sampler_view *cso)
+ {
+    struct fd5_pipe_sampler_view *so = CALLOC_STRUCT(fd5_pipe_sampler_view);
+-   struct fd_resource *rsc = fd_resource(prsc);
+-   enum pipe_format format = cso->format;
+-   unsigned lvl, layers = 0;
+ 
+    if (!so)
+       return NULL;
+ 
+-   if (format == PIPE_FORMAT_X32_S8X24_UINT) {
+-      rsc = rsc->stencil;
+-      format = rsc->b.b.format;
+-   }
+-
+    so->base = *cso;
+    pipe_reference(NULL, &prsc->reference);
+    so->base.texture = prsc;
+    so->base.reference.count = 1;
+    so->base.context = pctx;
+ 
++   /* With threaded context this runs on the application thread while a
++    * layout change of the resource may still be queued on the driver thread,
++    * so the layout is not read here: the texture constants are built at emit
++    * time, see fd5_sampler_view_update() (so->built is false until then).
++    */
++
++   return &so->base;
++}
++
++/* Build the texture constants from the current resource layout.  Called on
++ * the driver thread (emit), so it sees layout changes made there.
++ */
++void
++fd5_sampler_view_update(struct fd5_pipe_sampler_view *so)
++{
++   const struct pipe_sampler_view *cso = &so->base;
++   struct pipe_resource *prsc = cso->texture;
++   struct fd_resource *rsc = fd_resource(prsc);
++   enum pipe_format format = cso->format;
++   unsigned lvl, layers = 0;
++
++   if (format == PIPE_FORMAT_X32_S8X24_UINT) {
++      rsc = rsc->stencil;
++      format = rsc->b.b.format;
++   }
++
++   if (so->built && so->rsc_seqno == rsc->seqno)
++      return;
++
++   so->rsc_seqno = rsc->seqno;
++   so->built = true;
++
+    so->texconst0 = A5XX_TEX_CONST_0_FMT(fd5_pipe2tex(format)) |
+                    A5XX_TEX_CONST_0_SAMPLES(fd_msaa_samples(prsc->nr_samples)) |
+                    fd5_tex_swiz(format, cso->swizzle_r, cso->swizzle_g,
+@@ -214,8 +238,6 @@ fd5_sampler_view_create(struct pipe_context *pctx, struct pipe_resource *prsc,
+       so->texconst3 = A5XX_TEX_CONST_3_ARRAY_PITCH(rsc->layout.size) |
+                       A5XX_TEX_CONST_3_TILE_ALL | A5XX_TEX_CONST_3_FLAG;
+    }
+-
+-   return &so->base;
+ }
+ 
+ void
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_texture.h b/src/gallium/drivers/freedreno/a5xx/fd5_texture.h
+index 60126baa84a..42f00d10e92 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_texture.h
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_texture.h
+@@ -34,6 +34,14 @@ struct fd5_pipe_sampler_view {
+    uint32_t texconst0, texconst1, texconst2, texconst3, texconst5;
+    uint32_t texconst6, texconst7, texconst8, texconst9, texconst10, texconst11;
+    uint32_t offset;
++   /* The texture constants depend on the resource layout, which can change
++    * after the view is created (e.g. an internal A506 UBWC render target is
++    * linearized when it is bound as a shader image).  They are (re)built on
++    * the driver thread by fd5_sampler_view_update() whenever rsc_seqno does
++    * not match the resource's seqno.
++    */
++   uint16_t rsc_seqno;
++   bool built;
+ };
+ 
+ static inline struct fd5_pipe_sampler_view *
+@@ -42,6 +50,7 @@ fd5_pipe_sampler_view(struct pipe_sampler_view *pview)
+    return (struct fd5_pipe_sampler_view *)pview;
+ }
+ 
++void fd5_sampler_view_update(struct fd5_pipe_sampler_view *so);
+ void fd5_texture_init(struct pipe_context *pctx);
+ 
+ static inline enum a5xx_tex_type
+-- 
+2.43.0
+
