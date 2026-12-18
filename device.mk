@@ -61,6 +61,10 @@ PRODUCT_PACKAGES += android.hardware.power.stats-service.example
 # scanning.
 PRODUCT_PACKAGES += android.hardware.bluetooth_le.prebuilt.xml
 
+# The TAS5782M speaker is an audio output, which a device with a speaker must
+# report (CDD 7.8.2/C-1-1).
+PRODUCT_PACKAGES += android.hardware.audio.output.prebuilt.xml
+
 # The common libcamera recipe also declares unqualified FULL and RAW features.
 PRODUCT_PACKAGES += \
     com.android.hardware.camera.libcamera \
