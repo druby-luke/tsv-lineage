@@ -2,6 +2,9 @@
 <resources>
     <bool name="config_showNavigationBar">true</bool>
     <bool name="config_supportsHardwareMicToggle">true</bool>
+    <!-- The camera privacy shutter (SW_CAMERA_LENS_COVER) sets the hardware camera
+         toggle; report that SensorPrivacyManager supports it. -->
+    <bool name="config_supportsHardwareCamToggle">true</bool>
     <!-- Fixed wall/desk panel: never laid face down; avoid an extra accelerometer listener. -->
     <bool name="config_flipToScreenOffEnabled">false</bool>
     <bool name="config_automatic_brightness_available">true</bool>
