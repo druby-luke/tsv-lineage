@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Date: Wed, 18 Nov 2026 03:01:02 +0200
+Subject: [PATCH] freedreno/ir3: don't read past the end of user constant buffers
+
+Pushed UBO ranges are aligned to the const upload unit, 64 bytes on
+a3xx-a5xx, and ir3_emit_user_consts() copies the whole range straight
+from cb->user_buffer. User buffers shorter than the aligned size, such
+as RustiCL's kernel input, is read past its end, which crashes whenever
+the allocation ends next to an unmapped page. a6xx is not affected, it
+uploads user buffers to a BO at bind time.
+
+When the range runs past the end of the buffer, emit it from a
+zero-padded copy instead.
+
+Fixes: 852704976aa9 ("freedreno: Stop treating UBO 0 specially in UBO uploading.")
+Assisted-by: LLM
+Signed-off-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+(cherry picked from commit 29673701c432571838325a5092125df0184f84d1)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46724>
+
+Same change as ae8a741a8f2 in mesa-26.2.8 (stable backport of 29673701c432); applies to
+26.2.7 unchanged.
+---
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_const.h b/src/gallium/drivers/freedreno/ir3/ir3_const.h
+index 192c79cc2f9..fd98bb6d308 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_const.h
++++ b/src/gallium/drivers/freedreno/ir3/ir3_const.h
+@@ -177,7 +177,20 @@ ir3_emit_user_consts(const struct ir3_shader_variant *v,
+       if (cb->user_buffer) {
+          uint8_t *p = (uint8_t *)cb->user_buffer;
+          p += state->range[i].start;
+-         emit_const_user(ring, v, state->range[i].offset / 4, size / 4, (uint32_t *)p);
++         uint32_t avail = cb->buffer_size > state->range[i].start ?
++                          cb->buffer_size - state->range[i].start : 0;
++
++         if (avail >= size) {
++            emit_const_user(ring, v, state->range[i].offset / 4, size / 4,
++                            (uint32_t *)p);
++         } else {
++            /* the range is aligned up past the end of an unpadded user buffer */
++            uint32_t *padded = (uint32_t *)calloc(1, size);
++            memcpy(padded, p, avail);
++            emit_const_user(ring, v, state->range[i].offset / 4, size / 4,
++                            padded);
++            free(padded);
++         }
+       } else {
+          emit_const_prsc(ring, v, state->range[i].offset / 4, offset, size / 4,
+                          cb->buffer);
