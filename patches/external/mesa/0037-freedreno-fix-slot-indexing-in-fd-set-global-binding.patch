@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Date: Fri, 20 Nov 2026 17:14:14 +0530
+Subject: [PATCH] freedreno: fix slot indexing in fd_set_global_binding()
+
+The loop runs i over [first, first + count), then uses first + i to
+index the bindings array and i to index the caller's resources and
+handles arrays. Both are off by first: the caller passes count entries
+starting at index 0, and they belong in slots [first, first + count).
+
+With first > 0 this updates the wrong bindings slots, past the end of
+the array when it was only grown to first + count, and indexes
+resources[] and handles[] past their end while ignoring their leading
+entries.
+
+Loop over [0, count) instead, as v3d, panfrost and asahi do in the same
+dynarray-based code. rusticl, the only frontend using this hook, always
+passes first = 0, so there is no functional change today.
+
+Fixes: 5c43cf823cd ("freedreno: replace fixed array for globabl_bindings with dynamic array")
+Generated-by: LLM
+Signed-off-by: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+(cherry picked from commit f1b7d0273530d5f26737212479dfb0c4d4ac9258)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46724>
+
+Same change as 5b851c38eba in mesa-26.2.8 (stable backport of f1b7d0273530); applies to
+26.2.7 unchanged.
+---
+diff --git a/src/gallium/drivers/freedreno/freedreno_state.c b/src/gallium/drivers/freedreno/freedreno_state.c
+index 23f982c03b2..4448f04d0c1 100644
+--- a/src/gallium/drivers/freedreno/freedreno_state.c
++++ b/src/gallium/drivers/freedreno/freedreno_state.c
+@@ -737,7 +737,7 @@ fd_set_global_binding(struct pipe_context *pctx, unsigned first, unsigned count,
+                                 struct pipe_resource *, i) = NULL;
+    }
+ 
+-   for (unsigned i = first; i < first + count; ++i) {
++   for (unsigned i = 0; i < count; ++i) {
+       struct pipe_resource **res = util_dynarray_element(&ctx->global_bindings,
+                                                          struct pipe_resource *,
+                                                          first + i);

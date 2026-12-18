@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Date: Sun, 8 Nov 2026 02:08:16 +0200
+Subject: [PATCH] freedreno/a5xx: clear the whole border color entry
+
+An OpenCL kernel sampling an RG or RGBA image with CL_ADDRESS_CLAMP
+reads stale data as the border color.
+
+setup_border_colors() clears only the packed-format fields (rgb565,
+rgb5a1, rgba4, rgb10a2, z24) and then writes a border color entry only
+for the channels of the sampler's border_color_format. The float and
+integer fields keep whatever the upload buffer held. RustiCL never
+writes border_color_format, so its samplers arrive with
+PIPE_FORMAT_NONE, no channel matches and nothing is written.
+
+Zero the whole entry before filling it.  That replaces the per-field
+clears and the padding the debug build cleared on its own.
+
+Fixes: ed9152e2c1a2 ("freedreno: Use our border-color quirk")
+Assisted-by: LLM
+Signed-off-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+(cherry picked from commit f8e596afac6ae1cf1ec5409c75ea9818ef3f2196)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46724>
+
+Same change as 57215e26d6b in mesa-26.2.8 (stable backport of f8e596afac6a); applies to
+26.2.7 unchanged.
+---
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+index 2a69b7a4ad0..cfb398251d3 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+@@ -176,6 +176,8 @@ setup_border_colors(struct fd_texture_stateobj *tex,
+       struct pipe_sampler_state *sampler = tex->samplers[i];
+       union pipe_color_union *bc;
+ 
++      memset(e, 0, sizeof(*e));
++
+       if (!sampler)
+          continue;
+ 
+@@ -185,12 +187,6 @@ setup_border_colors(struct fd_texture_stateobj *tex,
+       const struct util_format_description *desc =
+          util_format_description(format);
+ 
+-      e->rgb565 = 0;
+-      e->rgb5a1 = 0;
+-      e->rgba4 = 0;
+-      e->rgb10a2 = 0;
+-      e->z24 = 0;
+-
+       for (j = 0; j < 4; j++) {
+          int c = desc->swizzle[j];
+          int cd = c;
+@@ -275,11 +271,6 @@ setup_border_colors(struct fd_texture_stateobj *tex,
+                e->z24 = f_u * 0xffffff;
+          }
+       }
+-
+-#if MESA_DEBUG
+-      memset(&e->__pad0, 0, sizeof(e->__pad0));
+-      memset(&e->__pad1, 0, sizeof(e->__pad1));
+-#endif
+    }
+ }
+ 
