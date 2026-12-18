@@ -7,6 +7,10 @@ On MSM8953 with bank bit 14, validate and import the single-plane UBWC 1.0 layou
 
 Drain compressed sysmem writes before clearing render-control enables. In GMEM, scope those enables to color restores before a linear depth or stencil restore reuses MRT0.
 
+A5xx now shares the render-control patch array with A3xx. Clearing
+the patch list leaves its backing storage allocated, so initialize
+and finalize the array as part of the common batch lifetime.
+
 Require the kernel to report bank bit 14, all three bank swizzles, and
 four-channel macrotiles before advertising or importing this layout. Add layout cases for native panel geometry, odd dimensions, and unsupported layouts.
 
@@ -538,6 +542,45 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_texture.c b/src/gallium/driv
     return &so->base;
  }
  
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.c b/src/gallium/drivers/freedreno/freedreno_batch.c
+--- a/src/gallium/drivers/freedreno/freedreno_batch.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch.c
+@@ -121,16 +121,13 @@ fd_batch_create(struct fd_context *ctx, bool nondraw)
+
+    batch->draw_patches = UTIL_DYNARRAY_INIT;
+    batch->fb_read_patches = UTIL_DYNARRAY_INIT;
++   batch->rbrc_patches = UTIL_DYNARRAY_INIT;
+
+    if (is_a2xx(ctx->screen)) {
+       batch->shader_patches = UTIL_DYNARRAY_INIT;
+       batch->gmem_patches = UTIL_DYNARRAY_INIT;
+    }
+
+-   if (is_a3xx(ctx->screen)) {
+-      batch->rbrc_patches = UTIL_DYNARRAY_INIT;
+-   }
+-
+    batch->samples = UTIL_DYNARRAY_INIT;
+
+    u_trace_init(&batch->trace, &ctx->trace_context);
+@@ -290,16 +287,14 @@ __fd_batch_destroy_locked(struct fd_batch *batch)
+    cleanup_submit(batch);
+
+    util_dynarray_fini(&batch->draw_patches);
+    util_dynarray_fini(&(batch->fb_read_patches));
++   util_dynarray_fini(&batch->rbrc_patches);
+
+    if (is_a2xx(batch->ctx->screen)) {
+       util_dynarray_fini(&batch->shader_patches);
+       util_dynarray_fini(&batch->gmem_patches);
+    }
+
+-   if (is_a3xx(batch->ctx->screen))
+-      util_dynarray_fini(&batch->rbrc_patches);
+-
+    while (batch->samples.size > 0) {
+       struct fd_hw_sample *samp =
+          util_dynarray_pop(&batch->samples, struct fd_hw_sample *);
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
 --- a/src/gallium/drivers/freedreno/freedreno_resource.c
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.c
