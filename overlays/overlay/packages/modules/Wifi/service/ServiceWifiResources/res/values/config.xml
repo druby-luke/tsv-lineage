@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Follow the local country from scan results (802.11d) instead of staying US; LOS 15.1 did this via qcacld. Ch12/13 stay disabled until the ath10k EEPROM regdomain (0x0 = US) is changed - user decision. -->
+    <bool translatable="false" name="config_wifiUpdateCountryCodeFromScanResultGeneric">true</bool>
+</resources>
