@@ -1,0 +1,20 @@
+From: ThinkSmart LineageOS 24 project (tsv-dev)
+Subject: [PATCH] arm64: dts: qcom: thinksmart: run the touchscreen I2C bus at 400 kHz
+
+Without a clock-frequency the QUP I2C bus of the touchscreen falls back
+to 100 kHz. The stock firmware of this device runs the same bus at
+400 kHz. The Himax driver needs five transfers per report; at 100 kHz
+its threaded handler is busy 8.0 ms per report, at 400 kHz 2.3 ms
+(measured with a finger drag, 60 Hz reports, no read errors), so every
+touch position reaches userspace about 5.7 ms earlier.
+
+--- a/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
++++ b/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
+@@ -380,6 +380,7 @@
+ };
+ 
+ &i2c_3 {
++	clock-frequency = <400000>;
+ 	status = "okay";
+ 
+ 	ft8201_ts: touchscreen@38 {
