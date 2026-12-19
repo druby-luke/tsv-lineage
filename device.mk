@@ -109,7 +109,8 @@ PRODUCT_SYSTEM_PROPERTIES += \
     dalvik.vm.usap_pool_enabled=true \
     debug.sf.use_phase_offsets_as_durations=1 \
     debug.sf.late.app.duration=21000000 \
-    debug.sf.late.sf.duration=11000000
+    debug.sf.late.sf.duration=11000000 \
+    ro.input.resampling=0
 
 # Gralloc5 mapper preloaded in zygote (frameworks/native patch 0001): saves ~9 ms of library
 # loading per app start (EGL preload on RenderThread). Must match the allocator's mapper suffix.
