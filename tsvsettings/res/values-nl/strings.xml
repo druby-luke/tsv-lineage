@@ -8,6 +8,6 @@
     <string name="perf_tile_label">Prestaties</string>
     <string name="perf_tile_on">Aan</string>
     <string name="perf_tile_off">Uit</string>
-    <string name="swraster_title">Zware dashboards: webpagina\'s op de CPU tekenen</string>
-    <string name="swraster_summary">Laat WebView pagina\'s tekenen met meerdere CPU-kernen in plaats van één GPU-thread. Zware dashboards (veel kaarten, vervaging, schaduwen) halen ongeveer 20 % meer beelden; eenvoudige pagina\'s iets minder. Geldt voor alle webweergaven; herstart de dashboard-app na het wijzigen.</string>
+    <string name="swraster_title">Webpagina\'s op de CPU tekenen (afgeraden)</string>
+    <string name="swraster_summary">Laat WebView pagina\'s tekenen met meerdere CPU-kernen in plaats van de GPU. Met de huidige GPU-driver is dat trager: ongeveer 5 % minder beelden op een zwaar dashboard en 2 % op eenvoudige pagina\'s. Alleen om te vergelijken; geldt voor alle webweergaven, herstart de dashboard-app na het wijzigen.</string>
 </resources>
