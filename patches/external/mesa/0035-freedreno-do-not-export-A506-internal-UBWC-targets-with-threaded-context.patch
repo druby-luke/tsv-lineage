@@ -25,8 +25,8 @@ that lock, so an export that is linearizing finishes before the first
 threaded context can record anything. The resource stays
 compressed and usable. eglExportDMABUFImageQueryMESA then returns
 EGL_TRUE with DRM_FORMAT_MOD_INVALID, and eglExportDMABUFImageMESA
-fails without handing out an fd (with the egl_dri2 change of the
-internal UBWC patch). Without threaded context nothing changes.
+fails without handing out an fd. Without threaded context the export
+still linearizes as before.
 
 In practice this turns the export of internal render targets off
 wherever threaded context is on: every Android process that renders
@@ -36,20 +36,108 @@ and gralloc/AHB and gbm buffers are allocated shared, so they never get
 internal UBWC and still export. debug.mesa.gallium.thread=0 restores the
 linearizing export.
 
+The stride and offset queries finalize the layout like the modifier
+query (linearize without threaded context, refuse with it), so every
+export query describes the final layout, also an
+eglExportDMABUFImageMESA call with fds == NULL. egl_dri2 fails that
+call when a stride or offset query is refused, as it already does for a
+refused fd; before, the refused values became zeros and the call
+returned EGL_TRUE. That egl_dri2 change applies to every driver: one
+whose stride or offset query fails now gets EGL_FALSE instead of
+success with zeros.
+
+When the handle export itself fails (a BO heap sub-allocation cannot be
+exported as a dma-buf), the generic fallback reallocates the resource on
+the auxiliary context, which can flush a threaded context's pending
+render batch from the wrong thread in the same way. On a5xx with a
+threaded context that fallback is refused too: the export fails and the
+resource is left as it was.
+
 Linearizing earlier, in flush_resource when the EGLImage is created,
 was measured and rejected: EGLImages are created for in-process sharing
 far more often than they are exported (during two minutes of dashboard
 and UI scenes about 600 linearizations ran there, almost all in the
-WebView process), and each would
-lose UBWC for good (-3.6 % fps on a WebView dashboard).
+WebView process), and each would lose UBWC for good (-3.6 % fps on a
+WebView dashboard).
 
 Assisted-by: LLM
----
- .../drivers/freedreno/freedreno_context.c     |  8 +++
- .../drivers/freedreno/freedreno_resource.c    | 62 +++++++++++++++----
- .../drivers/freedreno/freedreno_screen.h      |  6 ++
- 3 files changed, 64 insertions(+), 12 deletions(-)
 
+diff --git a/src/egl/drivers/dri2/egl_dri2.c b/src/egl/drivers/dri2/egl_dri2.c
+index 35a43d9d522..99598a1300e 100644
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -2602,42 +2602,50 @@ dri2_export_dma_buf_image_mesa(_EGLDisplay *disp, _EGLImage *img, int *fds,
+       if (i)
+          image = dri2_from_planar(image, i, NULL);
+ 
++      bool ok = true;
++
+       if (fds) {
+          /* EGL_MESA_image_dma_buf_export spec says:
+           *    "If the number of fds is less than the number of planes, then
+           *    subsequent fd slots should contain -1."
+           */
+          if (i == 0 || is_disjoint) {
+-            if (!dri2_query_image(image, __DRI_IMAGE_ATTRIB_FD, &fds[i])) {
+-               /* v5: the driver refused this plane's export (e.g. freedreno
+-                * a5xx: failed to linearize an internal UBWC render target).
+-                * Fail the whole export and hand out no fd: close any fd
+-                * already exported for an earlier disjoint plane and set
+-                * every slot this call wrote to -1.
+-                */
+-               for (int j = 0; j < i; j++)
+-                  if (fds[j] >= 0) {
+-                     close(fds[j]);
+-                     fds[j] = -1;
+-                  }
++            ok = dri2_query_image(image, __DRI_IMAGE_ATTRIB_FD, &fds[i]);
++            if (!ok)
+                fds[i] = -1;
+-               if (i)
+-                  dri2_destroy_image(image);
+-               mtx_unlock(&dri2_dpy->lock);
+-               return EGL_FALSE;
+-            }
+          } else
+             fds[i] = -1;
+       }
+ 
+-      if (strides && !dri2_query_image(image, __DRI_IMAGE_ATTRIB_STRIDE, &strides[i]))
+-         strides[i] = 0;
++      /* A refused stride or offset query fails the export too.  With
++       * fds == NULL (metadata only) the call would otherwise report success
++       * with a zero stride.
++       */
++      if (ok && strides)
++         ok = dri2_query_image(image, __DRI_IMAGE_ATTRIB_STRIDE, &strides[i]);
+ 
+-      if (offsets && !dri2_query_image(image, __DRI_IMAGE_ATTRIB_OFFSET, &offsets[i]))
+-         offsets[i] = 0;
++      if (ok && offsets)
++         ok = dri2_query_image(image, __DRI_IMAGE_ATTRIB_OFFSET, &offsets[i]);
+ 
+       if (i)
+          dri2_destroy_image(image);
++
++      if (!ok) {
++         /* The driver refused this plane's export (e.g. freedreno a5xx:
++          * failed to linearize an internal UBWC render target).  Fail the
++          * whole export and hand out no fd: close every fd this call
++          * exported and set its slot to -1.
++          */
++         if (fds) {
++            for (int j = 0; j <= i; j++)
++               if (fds[j] >= 0) {
++                  close(fds[j]);
++                  fds[j] = -1;
++               }
++         }
++         mtx_unlock(&dri2_dpy->lock);
++         return EGL_FALSE;
++      }
+    }
+ 
+    mtx_unlock(&dri2_dpy->lock);
 diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
 index d2477d09570..76300836328 100644
 --- a/src/gallium/drivers/freedreno/freedreno_context.c
@@ -70,7 +158,7 @@ index d2477d09570..76300836328 100644
  
     return tc;
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
-index a73121fa807..615b464d6a6 100644
+index a73121fa807..a6680687113 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.c
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.c
 @@ -699,6 +699,29 @@ flush_resource(struct fd_context *ctx, struct fd_resource *rsc,
@@ -103,7 +191,7 @@ index a73121fa807..615b464d6a6 100644
  static void
  fd_flush_resource(struct pipe_context *pctx, struct pipe_resource *prsc)
     in_dt
-@@ -1125,19 +1148,25 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
+@@ -1125,23 +1148,30 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
      * the transition fails, fail the export cleanly: do NOT mark the resource
      * shared and do NOT hand out the still-compressed BO under linear
      * metadata.  Already-imported UBWC buffers keep their modifier, as before.
@@ -136,44 +224,129 @@ index a73121fa807..615b464d6a6 100644
           return false;
        }
     }
-@@ -1203,6 +1232,17 @@ fd_resource_get_param(struct pipe_screen *pscreen,
+ 
++   bool was_shared = rsc->b.is_shared;
+    rsc->b.is_shared = true;
+ 
+    if (prsc->target == PIPE_BUFFER)
+@@ -1162,6 +1192,20 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
+                                       fd_resource_pitch(rsc, 0), handle);
+ 
+    if (!ret && !(prsc->bind & PIPE_BIND_SHARED)) {
++      /* a5xx with threaded context: the reallocation below runs on the
++       * auxiliary context from the calling thread.  It flushes the batches
++       * that render to the resource, which can be a threaded context's batch
++       * on a thread that is not its driver thread, and swaps the BO while a
++       * driver thread may still execute queued work on the resource (see
++       * a506_has_threaded_ctx()).  Fail the export instead.
++       */
++      if (fd_screen(pscreen)->gen == 5 &&
++          a506_has_threaded_ctx(fd_screen(pscreen))) {
++         rsc->b.is_shared = was_shared;
++         mesa_logw_once("a5xx: not reallocating a resource for export with "
++                        "threaded context");
++         return false;
++      }
+ 
+       pctx = threaded_context_unwrap_sync(pctx);
+ 
+@@ -1171,6 +1215,18 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
+        */
+       struct fd_context *ctx = fd_screen_aux_context_get(pscreen);
+ 
++      /* check again under the aux lock: the first threaded context records
++       * itself under it
++       */
++      if (fd_screen(pscreen)->gen == 5 &&
++          a506_has_threaded_ctx(fd_screen(pscreen))) {
++         fd_screen_aux_context_put(pscreen);
++         rsc->b.is_shared = was_shared;
++         mesa_logw_once("a5xx: not reallocating a resource for export with "
++                        "threaded context");
++         return false;
++      }
++
+       /* Since gl is horrible, we can end up getting asked to export a handle
+        * for a rsc which was not originally allocated in a way that can be
+        * exported (for ex, sub-allocation or in the case of virtgpu we need
+@@ -1203,6 +1259,42 @@ fd_resource_get_param(struct pipe_screen *pscreen,
  {
     struct fd_resource *rsc = fd_resource(util_resource_at_index(prsc, plane));
  
-+   /* An internal A506 UBWC render target that cannot be exported with
-+    * threaded context (see fd_resource_get_handle()) has no exported layout
-+    * to describe.
++   /* Finalize the layout BEFORE any of it is reported.  The EGL
++    * export queries (eglExportDMABUFImageQueryMESA, eglExportDMABUFImageMESA
++    * with or without fds) read the modifier, stride and offset through this
++    * path, so an internal A506 UBWC render target that is not yet shared is
++    * linearized here and every query describes the linear layout; a later
++    * export (fd_resource_get_handle) then exports that final layout without
++    * re-deciding.  Reporting the compressed layout here and linearizing at
++    * export would hand the importer a linear FD with compressed metadata.
++    * If the transition fails, or a threaded context exists (the layout
++    * cannot be changed from here then, see fd_resource_get_handle()), the
++    * query fails: exporting would fail as well.
 +    */
 +   if ((param == PIPE_RESOURCE_PARAM_STRIDE ||
 +        param == PIPE_RESOURCE_PARAM_OFFSET ||
 +        param == PIPE_RESOURCE_PARAM_MODIFIER) &&
-+       a506_internal_ubwc_pending(fd_screen(pscreen), rsc) &&
-+       a506_has_threaded_ctx(fd_screen(pscreen)))
-+      return false;
++       a506_internal_ubwc_pending(fd_screen(pscreen), rsc)) {
++      if (a506_has_threaded_ctx(fd_screen(pscreen)))
++         return false;
++
++      struct fd_context *actx = fd_screen_aux_context_get(pscreen);
++      /* re-check under the aux lock: a concurrent query/export may have
++       * linearized the resource already (serialized, not incorrect), and the
++       * first threaded context may have been created meanwhile.
++       * fd_resource_get_param is not assert_dt, so take the access cap
++       * explicitly for the analysis (runtime exclusion is the aux lock). */
++      bool ok = !a506_has_threaded_ctx(fd_screen(pscreen));
++      if (ok && rsc->layout.ubwc_layer_size) {
++         fd_context_access_begin(actx);
++         ok = fd_resource_uncompress(actx, rsc, true);
++         fd_context_access_end(actx);
++      }
++      fd_screen_aux_context_put(pscreen);
++      if (!ok)
++         return false;
++   }
 +
     switch (param) {
     case PIPE_RESOURCE_PARAM_STRIDE:
        *value = fd_resource_pitch(rsc, 0);
-@@ -1227,16 +1267,14 @@ fd_resource_get_param(struct pipe_screen *pscreen,
-        * compressed metadata.  If the transition fails the query fails too:
-        * exporting would fail as well.
-        */
+@@ -1217,34 +1309,6 @@ fd_resource_get_param(struct pipe_screen *pscreen,
+       }
+       return true;
+    case PIPE_RESOURCE_PARAM_MODIFIER:
+-      /* v4: finalize the layout BEFORE the modifier is reported.  The EGL
+-       * export query (eglExportDMABUFImageQueryMESA) reads the modifier
+-       * through this path, so an internal A506 UBWC render target that is
+-       * not yet shared is linearized here and the query reports LINEAR; a
+-       * later export (fd_resource_get_handle) then exports the already-final
+-       * linear layout without re-deciding.  Reporting QCOM_COMPRESSED here
+-       * and linearizing at export would hand the importer a linear FD with
+-       * compressed metadata.  If the transition fails the query fails too:
+-       * exporting would fail as well.
+-       */
 -      if (prsc->target != PIPE_BUFFER && !rsc->b.is_shared &&
 -          fd_screen(pscreen)->supports_a506_ubwc &&
 -          rsc->layout.ubwc_layer_size) {
-+      if (a506_internal_ubwc_pending(fd_screen(pscreen), rsc)) {
-          struct fd_context *actx = fd_screen_aux_context_get(pscreen);
-          /* re-check under the aux lock: a concurrent query/export may have
-           * linearized the resource already (serialized, not incorrect).
-           * fd_resource_get_param is not assert_dt, so take the access cap
-           * explicitly for the analysis (runtime exclusion is the aux lock). */
+-         struct fd_context *actx = fd_screen_aux_context_get(pscreen);
+-         /* re-check under the aux lock: a concurrent query/export may have
+-          * linearized the resource already (serialized, not incorrect).
+-          * fd_resource_get_param is not assert_dt, so take the access cap
+-          * explicitly for the analysis (runtime exclusion is the aux lock). */
 -         bool ok = true;
 -         if (rsc->layout.ubwc_layer_size) {
-+         bool ok = !a506_has_threaded_ctx(fd_screen(pscreen));
-+         if (ok && rsc->layout.ubwc_layer_size) {
-             fd_context_access_begin(actx);
-             ok = fd_resource_uncompress(actx, rsc, true);
-             fd_context_access_end(actx);
+-            fd_context_access_begin(actx);
+-            ok = fd_resource_uncompress(actx, rsc, true);
+-            fd_context_access_end(actx);
+-         }
+-         fd_screen_aux_context_put(pscreen);
+-         if (!ok)
+-            return false;
+-      }
+       *value = fd_resource_modifier(rsc);
+       return true;
+    case PIPE_RESOURCE_PARAM_NPLANES:
 diff --git a/src/gallium/drivers/freedreno/freedreno_screen.h b/src/gallium/drivers/freedreno/freedreno_screen.h
 index 46b7041604e..413651f622e 100644
 --- a/src/gallium/drivers/freedreno/freedreno_screen.h

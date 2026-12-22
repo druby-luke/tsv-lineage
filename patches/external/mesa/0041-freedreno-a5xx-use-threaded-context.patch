@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:00:00 +0100
+Subject: [PATCH] freedreno/a5xx: use threaded context
+
+Wrap a5xx contexts in u_threaded_context, as a6xx does, so command
+stream encoding runs on a per-context driver thread instead of the
+application's GL thread. GALLIUM_THREAD=0 (debug.mesa.gallium.thread=0
+on Android) turns the threading off; the constbuf0 cap below stays.
+
+u_threaded_context requires the prefer_real_buffer_in_constbuf0 screen
+cap, so set it for a5xx as well.
+
+Depends on "freedreno: drop the batch reference of a replaced batch
+fence": a TC async flush replaces the batch's pre-created fence, and
+without that fix every such flush leaks a batch until the batch cache
+spins.
+
+fd_pipe_fence_server_sync() only checked whether the flush behind the
+fence had happened. With threaded context another context's flush can
+still be queued on its driver thread, and then the waiting context's work
+can be submitted first. The case found by reading the code is a
+glFenceSync() made while the share group had one context, which defers
+the flush; with more contexts it flushes synchronously. Wait for that
+flush, for at most one second in case the application never flushed the
+other context (a flush that finishes later than that is not waited for
+either). It was not seen to fail in a test. The code is shared with
+a6xx, where this is not tested.
+
+Adreno 506 (ThinkSmart View, Android 17), this series against the same
+Mesa without it, bind-mounted on the same image, 4 ABBA rounds, BO heaps
+off: a WebView Home Assistant dashboard whose RenderThread is CPU-bound
+gains 30 % app fps (16.7 -> 21.6) and WebGL 24 % (40.1 -> 49.9); the web,
+list, animation, canvas and layer scenes stay within 0.5 % (at the 60 fps
+limit with and without it), a heavier WebGL scene within 2.5 %. Cold app
+starts: Settings +1.6 %, Glimpse +5.6 % (slower in 3 of 4 rounds), with
+overlapping ranges.
+
+Assisted-by: LLM
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.c b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+index 3fda7cb5320..d1f3e5126ac 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_context.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+@@ -96,5 +96,5 @@ fd5_context_create(struct pipe_screen *pscreen, void *priv,
+    fd5_ctx->border_color_uploader =
+       u_upload_create(pctx, 4096, 0, PIPE_USAGE_STREAM, 0);
+ 
+-   return pctx;
++   return fd_context_init_tc(pctx, flags);
+ }
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
+index a1841518f92..5c36a43c789 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.c
++++ b/src/gallium/drivers/freedreno/freedreno_fence.c
+@@ -218,6 +218,15 @@ fd_pipe_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f
+ 
+    MESA_TRACE_FUNC();
+ 
++   /* With threaded context the flush behind another context's fence may still
++    * be queued on that context's driver thread.  Work after this wait must not
++    * run before it, so let the flush happen first.  Bounded, in case the
++    * application never flushed the other context:
++    */
++   if (fence->ctx != ctx)
++      util_queue_fence_wait_timeout(&fence->ready,
++                                    os_time_get_absolute_timeout(1000000000));
++
+    /* NOTE: we don't expect the combination of fence-fd + async-flush-fence,
+     * so timeout==0 is ok here:
+     */
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index ff34e38c67b..2a2465c472e 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -386,7 +386,7 @@ fd_init_screen_caps(struct fd_screen *screen)
+    /* this is probably not totally correct.. but it's a start: */
+ 
+    /* Supported features (boolean caps). */
+-   if (is_a6xx(screen)) {
++   if (is_a6xx(screen) || is_a5xx(screen)) {
+       /* Direct upload is slightly faster without TC, and indirect causes
+        * regression on at least a3xx.
+        */
+-- 
+2.56.1
+
