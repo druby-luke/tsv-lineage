@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:54:21 +0100
+Subject: [PATCH] freedreno: a506: no bypass for batches that write
+ depth/stencil
+
+The A506 rule renders a batch that restores its colour target directly
+to memory while it writes little. It skips batches that restore depth or
+stencil, but not those that only write it: a new or invalidated buffer
+has nothing to restore, and a scissored or masked first clear is a draw,
+so the batch does not count as cleared either.
+
+Bypass and GMEM do not agree on the layout of depth/stencil in memory: a
+later pass that loads the buffer into GMEM gets wrong values.
+
+Leave these batches to GMEM. A batch that does not fit in GMEM still
+uses bypass, as before.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index 8704987..acef3c4 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -759,10 +759,13 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+     * that (16 small draws and 16 full-target ones look the same), so the
+     * decision uses the samples this render target's earlier batches wrote.
+     * Batches that clear, or restore depth/stencil, keep the existing choice.
++    * So do batches that write depth/stencil: bypass does not write it in the
++    * layout that a later GMEM pass loads.
+     */
+    if (!sysmem && ctx->emit_sysmem_prep && ctx->screen->gpu_id == 506 &&
+        (batch->restore & FD_BUFFER_COLOR) &&
+-       !(batch->restore & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) &&
++       !((batch->restore | batch->resolve) &
++         (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) &&
+        !batch->cleared && pfb->samples <= 1 && !FD_DBG(GMEM)) {
+       int64_t max_draws = debug_get_option_a506_restore_max_draws();
+       if (max_draws < 0 || batch->num_draws <= max_draws) {
+-- 
+2.56.1
+
