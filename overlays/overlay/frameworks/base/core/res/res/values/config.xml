@@ -29,4 +29,12 @@
         <item>224</item>
         <item>255</item>
     </integer-array>
+    <!-- Scroll physics for this panel at density 160. LineageOS 15.1 ran it at 260, and the framework scales the
+         touch slop, the minimum fling speed and the fling deceleration with the density. These values give the same
+         pixels as the defaults (8 and 50 dp) at 260. The deceleration is friction * density, so the friction goes up
+         from 0.015 by 260/160. config_viewMaxFlingVelocity stays at the default: WebView uses that limit but not the
+         friction, so with a higher limit hard flicks in web pages would roll much further. -->
+    <dimen name="config_viewConfigurationTouchSlop">13dp</dimen>
+    <dimen name="config_viewMinFlingVelocity">81dp</dimen>
+    <item name="config_scrollFriction" format="float" type="dimen">0.0244</item>
 </resources>
