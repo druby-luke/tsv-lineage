@@ -30,4 +30,11 @@
         <item>224</item>
         <item>255</item>
     </integer-array>
+    <!-- Scroll physics of LineageOS 15.1 on this panel. It ran at density 260, we run at 160, and the framework
+         scales all of these with the density. The dp values give the same pixels as there (8, 50 and 8000 dp at
+         260). The deceleration is friction * ppi, so the friction goes up by 260/160 for the same fling. -->
+    <dimen name="config_viewConfigurationTouchSlop">13dp</dimen>
+    <dimen name="config_viewMinFlingVelocity">81dp</dimen>
+    <dimen name="config_viewMaxFlingVelocity">13000dp</dimen>
+    <item name="config_scrollFriction" format="float" type="dimen">0.0244</item>
 </resources>
