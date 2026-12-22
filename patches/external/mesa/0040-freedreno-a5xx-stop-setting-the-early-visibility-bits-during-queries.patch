@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fabricio Akio <fabricioakio@gmail.com>
+Date: Wed, 11 Nov 2026 11:22:42 +0000
+Subject: [PATCH] freedreno/a5xx: Stop setting the early visibility bits during
+ queries
+
+The RB_RENDER_CNTL and GRAS_SC_CNTL EARLYVIZOUTEN bits are set for
+every draw while an occlusion query is active, and on a508 such a draw
+loses most of its triangles. Neither fd6 nor turnip sets them. The blob
+on a508 sets both bits for an occlusion draw with colour writes masked,
+and neither for a draw that writes colour.
+
+The query does not need them, the count comes from ZPASS_DONE, so do
+not set them.
+
+Fixes: e769349fc619 ("freedreno/a5xx: occlusion query")
+Assisted-by: LLM
+Signed-off-by: Fabricio Akio <fabricioakio@gmail.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46164>
+(cherry picked from commit 4c97e46054542ae89938e11183d752469f863339)
+
+[Backport to 26.2.7: this tree still names the bits SAMPLES_PASSED; the
+context is adapted to patch 0022, and the comment hunk of upstream does
+not apply here. The same pixel loss was seen on an A506.]
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.h b/src/gallium/drivers/freedreno/a5xx/fd5_emit.h
+index bf5d5aa..b9a3216 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.h
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.h
+@@ -190,10 +190,8 @@ fd5_emit_render_cntl(struct fd_context *ctx, bool blit, bool binning) assert_dt
+    struct fd_ringbuffer *ring =
+       binning ? ctx->batch->binning : ctx->batch->draw;
+ 
+-   bool samples_passed = (ctx->occlusion_queries_active > 0);
+    uint32_t value = COND(binning, A5XX_RB_RENDER_CNTL_BINNING_PASS) |
+                     COND(binning, A5XX_RB_RENDER_CNTL_DISABLE_COLOR_PIPE) |
+-                    COND(samples_passed, A5XX_RB_RENDER_CNTL_SAMPLES_PASSED) |
+                     COND(!blit, 0x8);
+    OUT_PKT4(ring, REG_A5XX_RB_RENDER_CNTL, 1);
+    if (!binning && fd5_ubwc_mrt_flags(&ctx->batch->framebuffer))
+@@ -203,8 +201,7 @@ fd5_emit_render_cntl(struct fd_context *ctx, bool blit, bool binning) assert_dt
+ 
+    OUT_PKT4(ring, REG_A5XX_GRAS_SC_CNTL, 1);
+    OUT_RING(ring, 0x00000008 | /* GRAS_SC_CNTL */
+-                     COND(binning, A5XX_GRAS_SC_CNTL_BINNING_PASS) |
+-                     COND(samples_passed, A5XX_GRAS_SC_CNTL_SAMPLES_PASSED));
++                     COND(binning, A5XX_GRAS_SC_CNTL_BINNING_PASS));
+ }
+ 
+ static inline void
+-- 
+2.56.1
+
