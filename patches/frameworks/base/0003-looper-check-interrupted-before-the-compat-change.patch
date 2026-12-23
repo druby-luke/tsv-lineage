@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:53:56 +0100
+Subject: [PATCH] Looper: check for an interrupted thread before the compat
+ change
+
+Since Android 17 the loop asks CompatChanges after every message whether
+the interrupted state must be cleared. In an app that walks the change
+rules, looks the uid up, checks a log level and hashes a change report,
+each time. In profiles of a ThinkSmart View it is 8.1 % of the CPU time
+of SystemUI's main thread while the shade opens and closes, and 5.4 % of
+the launcher's in the app drawer. With this patch it is gone from both.
+
+The answer only matters when the thread is interrupted, which it almost
+never is. Read that flag first. The interrupted state is handled as
+before; the compat change is only reported when a thread was
+interrupted.
+
+Assisted-by: LLM
+---
+diff --git a/core/java/android/os/Looper.java b/core/java/android/os/Looper.java
+index 14617aa..d120b51 100644
+--- a/core/java/android/os/Looper.java
++++ b/core/java/android/os/Looper.java
+@@ -294,7 +294,10 @@ public final class Looper {
+         }
+         try {
+             msg.target.dispatchMessage(msg);
+-            if (isLooperClearsThreadInterruptedEnabled()) {
++            // The compat check is far more expensive than reading the flag, and this runs for every
++            // message: only ask when there is an interrupted state to clear.
++            if (Thread.currentThread().isInterrupted()
++                    && isLooperClearsThreadInterruptedEnabled()) {
+                 // Clear the interrupted state of the thread after dispatching the message.
+                 // This ensures that a new message dispatch starts with a clean interrupted state.
+                 Thread.interrupted();
+-- 
+2.56.1
+
