@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:12:00 +0100
+Subject: [PATCH] freedreno/a5xx: turn streamout off for programs without
+ outputs
+
+Streamout was only turned off for a program that has outputs itself. An
+ordinary draw after a transform feedback pass in the same batch left it
+on, and its vertices landed in the buffer behind the captured ones.
+
+Turn it off for every such draw in a batch that has used streamout.
+
+Assisted-by: LLM
+---
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+index dcb7a4f..380a407 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+@@ -120,6 +120,8 @@ fd5_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
+    draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
+ 
+    if (emit.streamout_mask) {
++      ctx->batch->streamout = true;
++
+       struct fd_ringbuffer *ring = ctx->batch->draw;
+ 
+       for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; i++) {
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+index 48af935..6e504b3 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+@@ -752,7 +752,10 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       }
+    }
+ 
+-   if (!emit->streamout_mask && info->num_outputs) {
++   /* Also for a program without outputs, when an earlier draw of the batch
++    * left streamout enabled.
++    */
++   if (!emit->streamout_mask && (info->num_outputs || ctx->batch->streamout)) {
+       OUT_PKT7(ring, CP_CONTEXT_REG_BUNCH, 4);
+       OUT_RING(ring, REG_A5XX_VPC_SO_CNTL);
+       OUT_RING(ring, 0);
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
+index d2caec5..a5b0e15 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -114,6 +114,7 @@ struct fd_batch {
+    bool needs_flush : 1;
+    bool flushed : 1;
+    bool tessellation : 1; /* tessellation used in batch */
++   bool streamout : 1;    /* streamout used in batch (a5xx) */
+ 
+    /* Keep track if WAIT_FOR_IDLE is needed for registers we need
+     * to update via RMW:
+-- 
+2.51.0
