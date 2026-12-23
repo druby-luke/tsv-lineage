@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:56:11 +0100
+Subject: [PATCH] freedreno: clear the dependency bit before the batch
+ reference is dropped
+
+A batch holds its dependencies as bits of dependents_mask, one per slot
+of the batch cache. batch_flush_dependencies() drops the reference to
+each dependency and clears the whole mask at the end. The last reference
+frees the slot, and another context can put its own batch there while
+the bit is still set.
+
+When that context then has to evict its batch because the cache is full,
+alloc_batch_locked() takes the old bit for a real dependency. It drops a
+reference that nobody holds, and the batch is freed while it is in use.
+
+Clear each bit before its reference is dropped.
+
+Assisted-by: LLM
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.c b/src/gallium/drivers/freedreno/freedreno_batch.c
+index 067f057..46b2053 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch.c
+@@ -218,6 +218,10 @@ batch_flush_dependencies(struct fd_batch *batch) assert_dt
+    foreach_batch (dep, cache, batch->dependents_mask) {
+       assert(dep->ctx == batch->ctx);
+       batch_flush(dep, false);
++      /* Before the reference is dropped: that can free the slot, and another
++       * context can put its own batch there.
++       */
++      batch->dependents_mask &= ~(1 << dep->idx);
+       fd_batch_reference(&dep, NULL);
+    }
+ 
+-- 
+2.56.1
+
