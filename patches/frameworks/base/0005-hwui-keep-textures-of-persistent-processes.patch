@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:30:00 +0100
+Subject: [PATCH] hwui: keep textures of persistent processes when their UI
+ hides
+
+SystemUI trims its graphics memory every time the notification shade
+closes. For persistent processes that also frees the icon textures, so
+the next open uploads all of them again while it is animating.
+
+Free only the scratch resources, as the default policy for apps does.
+Textures then stay until the cache limit pushes the oldest ones out;
+when the UI hides that limit is half of the normal one.
+The clean-up after at most 10 s of rest also leaves them alone.
+
+Assisted-by: LLM
+---
+diff --git a/libs/hwui/MemoryPolicy.cpp b/libs/hwui/MemoryPolicy.cpp
+index 21f4ca79b68c..48c97545986a 100644
+--- a/libs/hwui/MemoryPolicy.cpp
++++ b/libs/hwui/MemoryPolicy.cpp
+@@ -31,7 +31,7 @@ constexpr static MemoryPolicy sPersistentOrSystemPolicy{
+         .minimumResourceRetention = 1_s,
+         .maximumResourceRetention = 10_s,
+         .useAlternativeUiHidden = true,
+-        .purgeScratchOnly = false,
++        .purgeScratchOnly = true,
+ };
+ constexpr static MemoryPolicy sLowRamPolicy{
+         .useAlternativeUiHidden = true,
+-- 
+2.51.0
