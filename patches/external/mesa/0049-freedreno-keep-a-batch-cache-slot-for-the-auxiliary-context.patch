@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:03:10 +0100
+Subject: [PATCH] freedreno: keep a batch cache slot for the auxiliary context
+
+The auxiliary context has no batches of its own that it could evict. When
+other contexts hold all 32 slots, it waits forever for a free one, and so
+does the application thread that needs it, for instance for an export.
+Keep the last slot for it. One is enough: there is one auxiliary context
+and it has one batch at a time. An ordinary context can still wait for
+another one that holds all its slots, as before.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch_cache.c b/src/gallium/drivers/freedreno/freedreno_batch_cache.c
+index dc308d2..1092c7d 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch_cache.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch_cache.c
+@@ -372,9 +372,15 @@ alloc_batch_locked(struct fd_batch_cache *cache, struct fd_context *ctx,
+    struct fd_batch *batch;
+    uint32_t idx;
+ 
++   /* The last slot is for the auxiliary context.  It has no batches of its
++    * own that it could evict, and the contexts that hold all slots can be
++    * waiting for it.
++    */
++   uint32_t reserved = (ctx->flags & FD_CONTEXT_FLAG_AUX) ? 0 : 1u << 31;
++
+    fd_screen_assert_locked(ctx->screen);
+ 
+-   while ((idx = ffs(~cache->batch_mask)) == 0) {
++   while ((idx = ffs(~(cache->batch_mask | reserved))) == 0) {
+ #if 0
+       for (unsigned i = 0; i < ARRAY_SIZE(cache->batches); i++) {
+          batch = cache->batches[i];
+@@ -391,6 +397,8 @@ alloc_batch_locked(struct fd_batch_cache *cache, struct fd_context *ctx,
+        */
+       struct fd_batch *flush_batch = NULL;
+       for (unsigned i = 0; i < ARRAY_SIZE(cache->batches); i++) {
++         if (!cache->batches[i])
++            continue;
+          if (!flush_batch || (cache->batches[i]->seqno < flush_batch->seqno))
+             if (check_batch(cache->batches[i], ctx))
+                fd_batch_reference_locked(&flush_batch, cache->batches[i]);
+-- 
+2.56.1
+
