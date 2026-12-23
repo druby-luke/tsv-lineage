@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:13:00 +0100
+Subject: [PATCH] freedreno/a5xx: write streamout in the first tile
+
+A transform feedback draw in a batch that renders with hw binning wrote
+nothing. Streamout was only on during the binning pass, but the binning
+cmdstream never gets the streamout program.
+
+Don't use hw binning for a batch with streamout, and write the output
+while the first tile renders. The other tiles run with it off. Rendering
+such a batch in sysmem would be simpler, but a clear between two draws
+gives wrong pixels there.
+
+The later tiles see the buffer as it is after the first one. So when a
+transform feedback pass starts or resumes writing a buffer that the batch
+already uses, flush the batch first.
+
+Set the start offset once per batch, in the prologue. Every tile set it
+again, so a pass that continued in a later batch restarted at the
+beginning of the buffer.
+
+Assisted-by: LLM
+---
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+index 40917ef..1cd42f1 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+@@ -726,24 +726,30 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+ 
+          struct fd_bo *offset_bo = fd_resource(target->offset_buf)->bo;
+ 
++         /* Every tile runs this cmdstream, so set the start offset once per
++          * batch, in the prologue.  Then offset_bo holds the end offset after
++          * the batch, and a pass that continues in a later batch goes on from
++          * there.  It is in dwords, as the HW writes it.
++          */
+          if (so->reset & (1 << i)) {
+             assert(so->offsets[i] == 0);
+ 
+-            OUT_PKT7(ring, CP_MEM_WRITE, 3);
+-            OUT_RELOC(ring, offset_bo, 0, 0, 0);
+-            OUT_RING(ring, target->base.buffer_offset);
++            struct fd_ringbuffer *prologue = fd_batch_get_prologue(ctx->batch);
+ 
+-            OUT_PKT4(ring, REG_A5XX_VPC_SO_BUFFER_OFFSET(i), 1);
+-            OUT_RING(ring, target->base.buffer_offset);
+-         } else {
+-            OUT_PKT7(ring, CP_MEM_TO_REG, 3);
+-            OUT_RING(ring,
+-                     CP_MEM_TO_REG_0_REG(REG_A5XX_VPC_SO_BUFFER_OFFSET(i)) |
+-                        CP_MEM_TO_REG_0_SHIFT_BY_2 | CP_MEM_TO_REG_0_UNK31 |
+-                        CP_MEM_TO_REG_0_CNT(0));
+-            OUT_RELOC(ring, offset_bo, 0, 0, 0);
++            OUT_PKT7(prologue, CP_MEM_WRITE, 3);
++            OUT_RELOC(prologue, offset_bo, 0, 0, 0);
++            OUT_RING(prologue, target->base.buffer_offset >> 2);
++
++            OUT_PKT7(prologue, CP_WAIT_MEM_WRITES, 0);
+          }
+ 
++         OUT_PKT7(ring, CP_MEM_TO_REG, 3);
++         OUT_RING(ring,
++                  CP_MEM_TO_REG_0_REG(REG_A5XX_VPC_SO_BUFFER_OFFSET(i)) |
++                     CP_MEM_TO_REG_0_SHIFT_BY_2 | CP_MEM_TO_REG_0_UNK31 |
++                     CP_MEM_TO_REG_0_CNT(0));
++         OUT_RELOC(ring, offset_bo, 0, 0, 0);
++
+          // After a draw HW would write the new offset to offset_bo
+          OUT_PKT4(ring, REG_A5XX_VPC_SO_FLUSH_BASE(i), 2);
+          OUT_RELOC(ring, offset_bo, 0, 0, 0);
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+index 4229eeb..351cf51 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+@@ -264,6 +264,12 @@ use_hw_binning(struct fd_batch *batch)
+ {
+    const struct fd_gmem_stateobj *gmem = batch->gmem_state;
+ 
++   /* The binning cmdstream has no streamout state, so the first tile writes
++    * the output.  That one must not skip draws which are not visible there.
++    */
++   if (batch->streamout)
++      return false;
++
+    /* workaround: Like on a3xx, hw binning and scissor optimization
+     * don't play nice together.
+     *
+@@ -473,7 +479,7 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
+    emit_mrt(ring, pfb->nr_cbufs, pfb->cbufs, batch->gmem_state);
+    patch_render_cntl(batch, 0);
+ 
+-   /* Enable stream output for the first pass (likely the binning). */
++   /* Enable stream output, for the first tile. */
+    OUT_PKT4(ring, REG_A5XX_VPC_SO_OVERRIDE, 1);
+    OUT_RING(ring, 0);
+ 
+@@ -494,10 +500,6 @@ fd5_emit_tile_init(struct fd_batch *batch) assert_dt
+ 
+    fd5_set_render_mode(batch->ctx, ring, GMEM);
+ 
+-   /* XXX If we're in gmem mode but not doing HW binning, then after the first
+-    * tile we should disable stream output (fd6_gmem.c doesn't do that either).
+-    */
+-
+    emit_samples_passed(batch, ring, false);
+ }
+ 
+@@ -676,6 +678,13 @@ fd5_emit_tile_renderprep(struct fd_batch *batch, const struct fd_tile *tile)
+    const struct fd_gmem_stateobj *gmem = batch->gmem_state;
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+ 
++   /* Every tile runs all draws, but the output must be written once. */
++   if (batch->streamout && tile != &gmem->tile[0]) {
++      OUT_WFI5(ring);
++      OUT_PKT4(ring, REG_A5XX_VPC_SO_OVERRIDE, 1);
++      OUT_RING(ring, A5XX_VPC_SO_OVERRIDE_SO_DISABLE);
++   }
++
+    OUT_PKT4(ring, REG_A5XX_RB_CNTL, 1);
+    OUT_RING(ring,
+             A5XX_RB_CNTL_WIDTH(gmem->bin_w) | A5XX_RB_CNTL_HEIGHT(gmem->bin_h));
+@@ -829,7 +838,7 @@ fd5_emit_sysmem_prep(struct fd_batch *batch) assert_dt
+    OUT_PKT4(ring, REG_A5XX_RB_WINDOW_OFFSET, 1);
+    OUT_RING(ring, A5XX_RB_WINDOW_OFFSET_X(0) | A5XX_RB_WINDOW_OFFSET_Y(0));
+ 
+-   /* Enable stream output, since there's no binning pass to put it in. */
++   /* Enable stream output. */
+    OUT_PKT4(ring, REG_A5XX_VPC_SO_OVERRIDE, 1);
+    OUT_RING(ring, 0);
+ 
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_program.c b/src/gallium/drivers/freedreno/a5xx/fd5_program.c
+index 53c16cf..26970be 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_program.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_program.c
+@@ -425,9 +425,7 @@ fd5_program_emit(struct fd_context *ctx, struct fd_ringbuffer *ring,
+ 
+    /* If we have streamout, link against the real FS in the binning program,
+     * rather than the dummy FS used for binning pass state, to ensure the
+-    * OUTLOC's match.  Depending on whether we end up doing sysmem or gmem, the
+-    * actual streamout could happen with either the binning pass or draw pass
+-    * program, but the same streamout stateobj is used in either case:
++    * OUTLOC's match.
+     */
+    const struct ir3_shader_variant *link_fs = s[FS].v;
+    if (do_streamout && emit->binning_pass)
+@@ -477,9 +475,8 @@ fd5_program_emit(struct fd_context *ctx, struct fd_ringbuffer *ring,
+ 
+    /* If we have stream-out, we use the full shader for binning
+     * pass, rather than the optimized binning pass one, so that we
+-    * have all the varying outputs available for xfb.  So streamout
+-    * state should always be derived from the non-binning pass
+-    * program:
++    * have all the varying outputs available for xfb.  The streamout
++    * itself always happens with the draw pass program:
+     */
+    if (do_streamout && !emit->binning_pass)
+       emit_stream_out(ring, s[VS].v, &l);
+diff --git a/src/gallium/drivers/freedreno/freedreno_context.h b/src/gallium/drivers/freedreno/freedreno_context.h
+index ff038dc..323c6cb 100644
+--- a/src/gallium/drivers/freedreno/freedreno_context.h
++++ b/src/gallium/drivers/freedreno/freedreno_context.h
+@@ -87,6 +87,10 @@ struct fd_streamout_stateobj {
+    struct pipe_stream_output_target *targets[PIPE_MAX_SO_BUFFERS];
+    /* Bitmask of stream that should be reset. */
+    unsigned reset;
++   /* Bitmask of streams that were bound to continue, not reset, and that no
++    * draw has used since.
++    */
++   unsigned resumed;
+ 
+    unsigned num_targets;
+    /* Track offset from vtxcnt for streamout data.  This counter
+diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/drivers/freedreno/freedreno_draw.c
+index 368c611..a9fb4bb 100644
+--- a/src/gallium/drivers/freedreno/freedreno_draw.c
++++ b/src/gallium/drivers/freedreno/freedreno_draw.c
+@@ -292,6 +292,29 @@ update_draw_stats(struct fd_context *ctx, const struct pipe_draw_info *info,
+    }
+ }
+ 
++/* a5xx writes the streamout in the first tile, but every tile runs all draws
++ * of the batch.  If the batch already uses a buffer when a transform feedback
++ * pass starts or resumes, the later tiles would see the new contents too
++ * early.  Between the draws of an active pass the app may not use the buffer.
++ */
++static bool
++streamout_needs_new_batch(struct fd_context *ctx, struct fd_batch *batch)
++   assert_dt
++{
++   struct fd_streamout_stateobj *so = &ctx->streamout;
++
++   if (ctx->screen->gen != 5)
++      return false;
++
++   for (unsigned i = 0; i < so->num_targets; i++) {
++      if (so->targets[i] && ((so->reset | so->resumed) & (1 << i)) &&
++          batch_references_resource(batch, so->targets[i]->buffer))
++         return true;
++   }
++
++   return false;
++}
++
+ static void
+ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+             unsigned drawid_offset,
+@@ -346,6 +369,12 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+ 
+    struct fd_batch *batch = fd_context_batch_draw(ctx);
+ 
++   if (unlikely(streamout_needs_new_batch(ctx, batch))) {
++      fd_batch_flush(batch);
++      fd_batch_reference(&batch, NULL);
++      batch = fd_context_batch_draw(ctx);
++   }
++
+    batch_draw_tracking(batch, info, indirect);
+ 
+    while (unlikely(batch->flushed)) {
+@@ -387,6 +416,7 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+       assert(num_draws == 1);
+       ctx->streamout.offsets[i] += draws[0].count;
+    }
++   ctx->streamout.resumed = 0;
+ 
+    assert(!batch->flushed);
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_state.c b/src/gallium/drivers/freedreno/freedreno_state.c
+index b5a6389..05e5f33 100644
+--- a/src/gallium/drivers/freedreno/freedreno_state.c
++++ b/src/gallium/drivers/freedreno/freedreno_state.c
+@@ -697,6 +697,8 @@ fd_set_stream_output_targets(struct pipe_context *pctx, unsigned num_targets,
+       bool reset = (offsets[i] != (unsigned)-1);
+ 
+       so->reset |= (reset << i);
++      if (targets[i] && !reset)
++         so->resumed |= (1 << i);
+ 
+       if (targets[i]) {
+          fd_resource_set_usage(targets[i]->buffer, FD_DIRTY_STREAMOUT);
+-- 
+2.51.0
