@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:40:00 +0100
+Subject: [PATCH] freedreno/a5xx: emit the program before the constants for
+ streamout
+
+Every draw with streamout emits the program state again, and did that
+after the constants. fd5_program_emit() writes HLSQ_UPDATE_CNTL, which
+drops the constants that were just loaded. The second and later draws of
+a transform feedback pass then compute with the uniforms and the first
+vertex of the first draw.
+
+Emit the program first, as for a changed program. The textures are loaded
+again after it for the same reason.
+
+Assisted-by: LLM
+---
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+index 73b4cbf..48af935 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+@@ -623,7 +623,17 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       OUT_RING(ring, A5XX_GRAS_CL_VPORT_ZSCALE_0(vp->scale[2]));
+    }
+ 
+-   if (dirty & FD_DIRTY_PROG)
++   /* With streamout every draw emits the program state, to enable streamout
++    * again.  It must come before the constants: fd5_program_emit() writes
++    * HLSQ_UPDATE_CNTL, which drops the constants that were just loaded.
++    *
++    * We really should switch to setting up program state at compile time so we
++    * can separate the SO state from the rest, and not recompute all the time.
++    */
++   const bool emit_prog =
++      (dirty & FD_DIRTY_PROG) ||
++      (vp->stream_output.num_outputs && ctx->streamout.num_targets);
++   if (emit_prog)
+       fd5_program_emit(ctx, ring, emit);
+ 
+    if (dirty & FD_DIRTY_RASTERIZER) {
+@@ -748,13 +758,6 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       OUT_RING(ring, 0);
+       OUT_RING(ring, REG_A5XX_VPC_SO_BUF_CNTL);
+       OUT_RING(ring, 0);
+-   } else if (emit->streamout_mask && !(dirty & FD_DIRTY_PROG)) {
+-      /* reemit the program (if we haven't already) to re-enable streamout.  We
+-       * really should switch to setting up program state at compile time so we
+-       * can separate the SO state from the rest, and not recompute all the
+-       * time.
+-       */
+-      fd5_program_emit(ctx, ring, emit);
+    }
+ 
+    if (dirty & FD_DIRTY_BLEND) {
+@@ -820,7 +823,7 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+    /* The program's HLSQ_UPDATE_CNTL write discards state loaded before it
+     * that no draw has used yet, so reload it after the program.
+     */
+-   bool reload = dirty & FD_DIRTY_PROG;
++   bool reload = emit_prog;
+ 
+    if (reload || (ctx->dirty_shader[MESA_SHADER_VERTEX] & FD_DIRTY_SHADER_TEX)) {
+       needs_border |=
+-- 
+2.51.0
