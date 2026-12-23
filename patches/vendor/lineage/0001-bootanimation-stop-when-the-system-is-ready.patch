@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:40:00 +0100
+Subject: [PATCH] bootanimation: stop when the system is ready
+
+All parts have type c, which plays to the end even after the system has
+asked the animation to stop. The loop then finishes its round and the
+closing part of 210 frames follows. boot_completed and the launcher wait
+for that.
+
+Show the part with the logo at the start, while the system is still
+booting, and play the first part again as the way into the loop. Make the
+loop type p, which may stop at any frame.
+
+Assisted-by: LLM
+---
+diff --git a/bootanimation/desc.txt b/bootanimation/desc.txt
+--- a/bootanimation/desc.txt
++++ b/bootanimation/desc.txt
+@@ -1,3 +1,4 @@
+ c 1 0 part0
+-c 0 0 part1
+ c 1 0 part2
++p 1 0 part0
++p 0 0 part1
+-- 
+2.51.0
