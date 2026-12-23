@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:21:22 +0100
+Subject: [PATCH] DexOptHelper: run the background dexopt job on an always-on
+ screen
+
+ART compiles the used parts of an app in a job that needs a charging and
+idle device. Idle means 31 minutes with the screen off or on the screen
+saver, so on a screen that stays on the job never runs.
+
+Use ART's callback to drop only the idle requirement. JobScheduler keeps
+the charging and battery checks and cancels the job when one of them is no
+longer met. The job runs every 3 hours, at the earliest 30 minutes after
+boot.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/services/core/java/com/android/server/pm/DexOptHelper.java b/services/core/java/com/android/server/pm/DexOptHelper.java
+index 3e0f541..a385842 100644
+--- a/services/core/java/com/android/server/pm/DexOptHelper.java
++++ b/services/core/java/com/android/server/pm/DexOptHelper.java
+@@ -284,6 +284,13 @@ public final class DexOptHelper {
+         ArtManagerLocal artManager = new ArtManagerLocal(systemContext);
+         artManager.addDexoptDoneCallback(false /* onlyIncludeUpdates */, Runnable::run,
+                 pm.getDexOptHelper().new DexoptDoneHandler());
++        // The screen of this board stays on, so the device never becomes idle and the background
++        // job would never run. Drop that requirement; the charging and battery ones stay. Without
++        // it the job would start during boot, so leave out the first half hour of each period.
++        artManager.setScheduleBackgroundDexoptJobCallback(Runnable::run, builder ->
++                builder.setRequiresDeviceIdle(false)
++                        .setPeriodic(TimeUnit.HOURS.toMillis(3) /* intervalMillis */,
++                                TimeUnit.MINUTES.toMillis(150) /* flexMillis */));
+         LocalManagerRegistry.addManager(ArtManagerLocal.class, artManager);
+         sArtManagerLocalIsInitialized = true;
+ 
+-- 
+2.56.1
+

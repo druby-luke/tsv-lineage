@@ -106,6 +106,12 @@ PRODUCT_SOONG_NAMESPACES += \
 PRODUCT_SYSTEM_PROPERTIES += \
     dalvik.vm.usap_pool_enabled=true
 
+# ART's background compile job runs while the screen is on (frameworks/base 0004): two cores only.
+# On all cores about 12 % of the frames are late while it runs, on two none.
+PRODUCT_SYSTEM_PROPERTIES += \
+    dalvik.vm.background-dex2oat-threads=2 \
+    dalvik.vm.background-dex2oat-cpu-set=0,1
+
 # Kiosk Satellite (2026.11.38+, jxlarrea/kiosk-satellite#1646) reads ro.kiosk_satellite.legacy_renderer at its
 # first start and then uses its Legacy renderer (Skia) and Legacy WebView renderer, which run smoothest on the
 # Adreno 506. Both stay switchable in its settings. Readable by apps via sepolicy/private/property_contexts.
