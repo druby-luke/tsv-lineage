@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:44:07 +0100
+Subject: [PATCH] gallium/tc: keep the unflushed batch token with its flush
+ call
+
+tc_flush() attaches the token to the current batch and adds the flush
+call afterwards. If the call does not fit, tc_add_call() flushes that
+batch, which clears token->tc, and the call lands in the next batch,
+which is not queued. The fence then looks as if its flush was handed to
+the driver thread while it was not: threaded_context_flush() does
+nothing for it, and a client wait without a timeout on a fence made with
+PIPE_FLUSH_DEFERRED never returns if nothing else flushes the context.
+
+Start the next batch before taking the token.
+
+Found by reading the source. Seen with this file and a stub driver: a
+deferred fence got stuck at 2 of the 1536 fill levels of a batch, and at
+none with this change. On an Adreno 506 with threading on,
+glWaitSync() in a second context hung on such a fence with the next
+patch but without this one.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/gallium/auxiliary/util/u_threaded_context.c b/src/gallium/auxiliary/util/u_threaded_context.c
+index 481401c..ee9ab4c 100644
+--- a/src/gallium/auxiliary/util/u_threaded_context.c
++++ b/src/gallium/auxiliary/util/u_threaded_context.c
+@@ -3717,6 +3717,17 @@ tc_flush(struct pipe_context *_pipe, struct pipe_fence_handle **fence,
+       if (fence) {
+          struct tc_batch *next = &tc->batch_slots[tc->next];
+ 
++         /* The token has to belong to the batch that gets the flush call.  If
++          * the call does not fit, start the next batch before taking it.
++          * tc_flush_call is the larger of the two calls below.
++          */
++         if (next->num_total_slots + call_size(tc_flush_call) >
++             TC_SLOTS_PER_BATCH - 1) {
++            tc_batch_flush(tc, true);
++            tc->seen_fb_state = false;
++            next = &tc->batch_slots[tc->next];
++         }
++
+          if (!next->token) {
+             next->token = malloc(sizeof(*next->token));
+             if (!next->token)
+-- 
+2.56.1
+
