@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:26:00 +0100
+Subject: [PATCH] freedreno/a5xx: draw indirect draws in the binning pass
+
+An indirect draw ignored the requested visibility mode and always went on
+the list of draws to patch. In the binning cmdstream it then used the
+visibility stream that this same pass still has to write, and nothing was
+drawn.
+
+Take the mode of the pass, as direct draws do.
+
+Assisted-by: LLM
+---
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.h b/src/gallium/drivers/freedreno/a5xx/fd5_draw.h
+index ca586e9..9b34a7b 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.h
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.h
+@@ -21,6 +21,23 @@
+ 
+ void fd5_draw_init(struct pipe_context *pctx);
+ 
++static inline void
++fd5_draw_initiator(struct fd_batch *batch, struct fd_ringbuffer *ring,
++                   enum pc_di_primtype primtype,
++                   enum pc_di_vis_cull_mode vismode,
++                   enum pc_di_src_sel src_sel, enum a4xx_index_size idx_type)
++{
++   if (vismode == USE_VISIBILITY) {
++      /* leave vis mode blank for now, it will be patched up when
++       * we know if we are binning or not
++       */
++      OUT_RINGP(ring, DRAW4(primtype, src_sel, idx_type, 0),
++                &batch->draw_patches);
++   } else {
++      OUT_RING(ring, DRAW4(primtype, src_sel, idx_type, vismode));
++   }
++}
++
+ static inline void
+ fd5_draw(struct fd_batch *batch, struct fd_ringbuffer *ring,
+          enum pc_di_primtype primtype, enum pc_di_vis_cull_mode vismode,
+@@ -37,15 +54,7 @@ fd5_draw(struct fd_batch *batch, struct fd_ringbuffer *ring,
+    emit_marker5(ring, 7);
+ 
+    OUT_PKT7(ring, CP_DRAW_INDX_OFFSET, idx_buffer ? 7 : 3);
+-   if (vismode == USE_VISIBILITY) {
+-      /* leave vis mode blank for now, it will be patched up when
+-       * we know if we are binning or not
+-       */
+-      OUT_RINGP(ring, DRAW4(primtype, src_sel, idx_type, 0),
+-                &batch->draw_patches);
+-   } else {
+-      OUT_RING(ring, DRAW4(primtype, src_sel, idx_type, vismode));
+-   }
++   fd5_draw_initiator(batch, ring, primtype, vismode, src_sel, idx_type);
+    OUT_RING(ring, instances); /* NumInstances */
+    OUT_RING(ring, count);     /* NumIndices */
+    if (idx_buffer) {
+@@ -76,22 +85,22 @@ fd5_draw_emit(struct fd_batch *batch, struct fd_ringbuffer *ring,
+ 
+       emit_marker5(ring, 7);
+ 
++      idx_type = info->index_size ? fd4_size2indextype(info->index_size)
++                                  : INDEX4_SIZE_8_BIT;
++      src_sel = info->index_size ? DI_SRC_SEL_DMA : DI_SRC_SEL_AUTO_INDEX;
++
+       if (info->index_size) {
+          struct pipe_resource *idx = info->index.resource;
+          max_indices = idx->width0 / info->index_size;
+ 
+          OUT_PKT7(ring, CP_DRAW_INDX_INDIRECT, 6);
+-         OUT_RINGP(ring,
+-                   DRAW4(primtype, DI_SRC_SEL_DMA,
+-                         fd4_size2indextype(info->index_size), 0),
+-                   &batch->draw_patches);
++         fd5_draw_initiator(batch, ring, primtype, vismode, src_sel, idx_type);
+          OUT_RELOC(ring, fd_resource(idx)->bo, index_offset, 0, 0);
+          OUT_RING(ring, A5XX_CP_DRAW_INDX_INDIRECT_3_MAX_INDICES(max_indices));
+          OUT_RELOC(ring, ind->bo, indirect->offset, 0, 0);
+       } else {
+          OUT_PKT7(ring, CP_DRAW_INDIRECT, 3);
+-         OUT_RINGP(ring, DRAW4(primtype, DI_SRC_SEL_AUTO_INDEX, 0, 0),
+-                   &batch->draw_patches);
++         fd5_draw_initiator(batch, ring, primtype, vismode, src_sel, idx_type);
+          OUT_RELOC(ring, ind->bo, indirect->offset, 0, 0);
+       }
+ 
+-- 
+2.51.0
