@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:29:04 +0100
+Subject: [PATCH] freedreno: an upload must not replace the storage of a shared
+ texture
+
+When a draw that uses a linear texture is pending, an upload of the
+whole texture gives it new storage instead of waiting. If the texture
+was exported, or imported, the other side keeps the old storage and
+never sees the upload.
+
+Do not do that for a shared texture. Set is_shared and take the BO under
+the screen lock. An upload reads is_shared under the same lock, and once
+more before it replaces the storage, so an export in another thread
+cannot slip in between.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index a73121f..8583508 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -436,6 +436,16 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
+ 
+    fd_screen_lock(ctx->screen);
+ 
++   /* An upload must not replace the storage of a resource that was exported
++    * in the meantime: the importer would keep the old BO.
++    */
++   if (box && rsc->b.is_shared) {
++      fd_screen_unlock(ctx->screen);
++      ctx->in_shadow = false;
++      pipe_resource_reference(&pshadow, NULL);
++      return false;
++   }
++
+    /* Swap the backing bo's, so shadow becomes the old buffer,
+     * blit from shadow to new buffer.  From here on out, we
+     * cannot fail.
+@@ -852,6 +862,17 @@ resource_transfer_map_unsync(struct pipe_context *pctx,
+    return buf + offset;
+ }
+ 
++/* An export in another thread sets is_shared under the screen lock. */
++static bool
++resource_is_shared(struct fd_context *ctx, struct fd_resource *rsc)
++{
++   fd_screen_lock(ctx->screen);
++   bool shared = rsc->b.is_shared;
++   fd_screen_unlock(ctx->screen);
++
++   return shared;
++}
++
+ /**
+  * Note, with threaded_context, resource_transfer_map() is only called
+  * in driver thread, but resource_transfer_map_unsync() can be called in
+@@ -917,6 +938,8 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+           * Compute-only contexts don't have GMEM tile passes, so the simpler
+           * staging path is better.
+           *
++          * A shared resource keeps its storage: the importer has the same BO.
++          *
+           * TODO if a resource is shared across contexts with no clear
+           * barrier transition, the staging path could be problematic, since
+           * another thread could race a read reference on the resource after
+@@ -925,6 +948,7 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+           */
+          if (needs_flush && !(usage & TC_TRANSFER_MAP_NO_INVALIDATE) &&
+                !(ctx->flags & PIPE_CONTEXT_COMPUTE_ONLY) &&
++               !resource_is_shared(ctx, rsc) &&
+                fd_try_shadow_resource(ctx, rsc, level, box, DRM_FORMAT_MOD_LINEAR)) {
+             needs_flush = busy = false;
+             ctx->stats.shadow_uploads++;
+@@ -1142,24 +1166,31 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
+       }
+    }
+ 
++   /* Mark it shared and take the BO in one step: an upload in another thread
++    * checks is_shared under the same lock before it replaces the storage.
++    */
++   fd_screen_lock(fd_screen(pscreen));
+    rsc->b.is_shared = true;
++   struct fd_bo *bo = fd_bo_ref(rsc->bo);
++   unsigned pitch = fd_resource_pitch(rsc, 0);
++   handle->modifier = fd_resource_modifier(rsc);
++   fd_screen_unlock(fd_screen(pscreen));
+ 
+    if (prsc->target == PIPE_BUFFER)
+       tc_buffer_disable_cpu_storage(&rsc->b.b);
+ 
+-   handle->modifier = fd_resource_modifier(rsc);
+-
+    if (prsc->target != PIPE_BUFFER) {
+       struct fdl_metadata metadata = {
+          .modifier = handle->modifier,
+       };
+-      fd_bo_set_metadata(rsc->bo, &metadata, sizeof(metadata));
++      fd_bo_set_metadata(bo, &metadata, sizeof(metadata));
+    }
+ 
+    DBG("%" PRSC_FMT ", modifier=%" PRIx64, PRSC_ARGS(prsc), handle->modifier);
+ 
+-   bool ret = fd_screen_bo_get_handle(pscreen, rsc->bo, rsc->scanout,
+-                                      fd_resource_pitch(rsc, 0), handle);
++   bool ret = fd_screen_bo_get_handle(pscreen, bo, rsc->scanout, pitch, handle);
++
++   fd_bo_del(bo);
+ 
+    if (!ret && !(prsc->bind & PIPE_BIND_SHARED)) {
+ 
+-- 
+2.56.1
+
