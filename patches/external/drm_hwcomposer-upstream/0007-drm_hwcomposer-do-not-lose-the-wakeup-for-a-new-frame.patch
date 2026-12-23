@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gil Dekel <gildekel@google.com>
+Date: Tue, 13 Oct 2026 11:26:44 -0400
+Subject: [PATCH] BACKPORT: Fix lost-wakeup race in DrmAtomicStateManager::ThreadFn
+
+DrmAtomicStateManager::ThreadFn() previously called cv_.wait(lk)
+unconditionally before checking exit_thread_ or comparing frames_staged_
+against tracking_at_the_moment.
+
+If ~DrmAtomicStateManager() calls StopThread() before the newly spawned
+helper thread enters cv_.wait(lk) or during the unlocked window at the
+end of the cleanup loop, the cv_.notify_all() wakeup is lost and
+thread_.join() deadlocks. Similarly, if FinishPendingRequest()
+increments frames_staged_ and calls cv_.notify_all() while ThreadFn() is
+in sync_wait() or releasing mutex_ after CleanupPriorFrameResources(),
+the wakeup for the new frame is lost, delaying buffer release and
+forcing synchronous cleanup in WaitLastFrame() on the next frame.
+
+Pass a predicate to cv_.wait(lk, ...) that checks exit_thread_ or
+frames_staged_ > tracking_at_the_moment under mutex_ before sleeping and
+after waking.
+
+(cherry picked from commit f84c4bfe674aaccf943b2d95c33d42717d0f7c30)
+[backported from drm-hwcomposer main to the locked LineageOS lineage-24.0
+ revision: line numbers differ, change identical.]
+---
+ drm/DrmAtomicStateManager.cpp | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/drm/DrmAtomicStateManager.cpp b/drm/DrmAtomicStateManager.cpp
+index c229d5f..0cdb139 100644
+--- a/drm/DrmAtomicStateManager.cpp
++++ b/drm/DrmAtomicStateManager.cpp
+@@ -653,14 +653,13 @@ void DrmAtomicStateManager::ThreadFn() {
+     {
+       std::unique_lock lk(mutex_);
+       base::ScopedLockAssertion lock_assertion(mutex_);
+-      cv_.wait(lk);
++      cv_.wait(lk, [this, tracking_at_the_moment]() REQUIRES(mutex_) {
++        return exit_thread_ || frames_staged_ > tracking_at_the_moment;
++      });
+ 
+       if (exit_thread_)
+         break;
+ 
+-      if (frames_staged_ <= tracking_at_the_moment)
+-        continue;
+-
+       tracking_at_the_moment = frames_staged_;
+ 
+       present_fence = last_present_fence_;
