@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:54:21 +0100
+Subject: [PATCH] freedreno/a5xx: support stencil-only buffers
+
+GL_STENCIL_INDEX8 gets a packed Z24S8 buffer, because S8_UINT is not a
+depth/stencil format here. Every pass then moves four bytes per pixel
+between GMEM and memory where the stencil needs one, and a clear of only
+the stencil has to load the depth half first.
+
+Render S8_UINT as Z32_S8 without the Z32 plane. The depth format is
+DEPTH5_32 with base and pitch 0, and the buffer goes in the separate
+stencil registers. DEPTH5_NONE does not work, the stencil test then
+always passes.
+
+This needs the change before it: without it a first stencil clear that is
+scissored can go to bypass, and the next pass loads wrong values.
+
+This also changes the separate stencil buffer of Z32F_S8, which now
+shares the code: the GMEM pitch counts the samples, as load, store and
+the GMEM layout already do, and the array pitch in memory is that of the
+stencil buffer instead of the depth buffer.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+index 4f0f47f..dcb7a4f 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+@@ -301,8 +301,15 @@ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+       if (buffers & FD_BUFFER_STENCIL)
+          mask |= 0x2;
+ 
++      /* the only component of a stencil-only buffer is the first one */
++      bool s8 = pfb->zsbuf.format == PIPE_FORMAT_S8_UINT;
++      if (s8) {
++         clear = stencil & 0xff;
++         mask = (buffers & FD_BUFFER_STENCIL) ? 0x1 : 0;
++      }
++
+       OUT_PKT4(ring, REG_A5XX_RB_BLIT_CNTL, 1);
+-      OUT_RING(ring, A5XX_RB_BLIT_CNTL_BUF(BLIT_ZS));
++      OUT_RING(ring, A5XX_RB_BLIT_CNTL_BUF(s8 ? BLIT_S : BLIT_ZS));
+ 
+       OUT_PKT4(ring, REG_A5XX_RB_CLEAR_CNTL, 1);
+       OUT_RING(ring,
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_format.c b/src/gallium/drivers/freedreno/a5xx/fd5_format.c
+index db58abd..1f936c9 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_format.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_format.c
+@@ -376,6 +376,11 @@ fd5_pipe2depth(enum pipe_format format)
+    case PIPE_FORMAT_Z32_FLOAT:
+    case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+       return DEPTH5_32;
++   case PIPE_FORMAT_S8_UINT:
++      /* Z32_S8 minus the Z32 plane, see emit_zs().  The stencil test is off
++       * with DEPTH5_NONE.
++       */
++      return DEPTH5_32;
+    default:
+       return ~0;
+    }
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+index 6c94fc0..4229eeb 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+@@ -143,7 +143,11 @@ emit_zs(struct fd_ringbuffer *ring, struct pipe_surface *zsbuf,
+ 
+       OUT_PKT4(ring, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
+       OUT_RING(ring, A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(fmt));
+-      if (gmem) {
++      if (zsbuf->format == PIPE_FORMAT_S8_UINT) {
++         OUT_RING(ring, 0x00000000); /* no depth plane */
++         OUT_RING(ring, 0x00000000);
++         stride = size = 0;
++      } else if (gmem) {
+          OUT_RING(ring, gmem->zsbuf_base[0]); /* RB_DEPTH_BUFFER_BASE */
+          OUT_RING(ring, 0x00000000);          /* RB_DEPTH_BUFFER_BASE_HI */
+       } else {
+@@ -180,23 +184,28 @@ emit_zs(struct fd_ringbuffer *ring, struct pipe_surface *zsbuf,
+          OUT_RING(ring, 0x00000000);
+       }
+ 
+-      if (rsc->stencil) {
++      /* a stencil-only buffer is a separate stencil buffer without depth */
++      struct fd_resource *stencil =
++         (zsbuf->format == PIPE_FORMAT_S8_UINT) ? rsc : rsc->stencil;
++
++      if (stencil) {
+          if (gmem) {
+-            stride = 1 * gmem->bin_w;
++            stride = stencil->layout.cpp * gmem->bin_w;
+             size = stride * gmem->bin_h;
+          } else {
+-            stride = fd_resource_pitch(rsc->stencil, zsbuf->level);
+-            size = fd_resource_layer_stride(rsc, zsbuf->level);
++            stride = fd_resource_pitch(stencil, zsbuf->level);
++            size = fd_resource_layer_stride(stencil, zsbuf->level);
+          }
+ 
+          OUT_PKT4(ring, REG_A5XX_RB_STENCIL_INFO, 5);
+          OUT_RING(ring, A5XX_RB_STENCIL_INFO_SEPARATE_STENCIL);
+          if (gmem) {
+-            OUT_RING(ring, gmem->zsbuf_base[1]); /* RB_STENCIL_BASE_LO */
++            /* RB_STENCIL_BASE_LO */
++            OUT_RING(ring, gmem->zsbuf_base[stencil == rsc ? 0 : 1]);
+             OUT_RING(ring, 0x00000000);          /* RB_STENCIL_BASE_HI */
+          } else {
+-            OUT_RELOC(ring, rsc->stencil->bo,
+-               fd_resource_offset(rsc->stencil, zsbuf->level, zsbuf->first_layer),
++            OUT_RELOC(ring, stencil->bo,
++               fd_resource_offset(stencil, zsbuf->level, zsbuf->first_layer),
+                       0, 0); /* RB_STENCIL_BASE_LO/HI */
+          }
+          OUT_RING(ring, A5XX_RB_STENCIL_PITCH(stride));
+@@ -555,7 +564,7 @@ emit_mem2gmem_surf(struct fd_batch *batch, uint32_t base,
+ 
+    assert(psurf->first_layer == psurf->last_layer);
+ 
+-   if (buf == BLIT_S)
++   if (buf == BLIT_S && rsc->stencil)
+       rsc = rsc->stencil;
+ 
+    if ((buf == BLIT_ZS) || (buf == BLIT_S)) {
+@@ -652,7 +661,8 @@ fd5_emit_tile_mem2gmem(struct fd_batch *batch, const struct fd_tile *tile)
+       struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
+ 
+       if (!rsc->stencil || fd_gmem_needs_restore(batch, tile, FD_BUFFER_DEPTH))
+-         emit_mem2gmem_surf(batch, gmem->zsbuf_base[0], &pfb->zsbuf, BLIT_ZS);
++         emit_mem2gmem_surf(batch, gmem->zsbuf_base[0], &pfb->zsbuf,
++                            pfb->zsbuf.format == PIPE_FORMAT_S8_UINT ? BLIT_S : BLIT_ZS);
+       if (rsc->stencil && fd_gmem_needs_restore(batch, tile, FD_BUFFER_STENCIL))
+          emit_mem2gmem_surf(batch, gmem->zsbuf_base[1], &pfb->zsbuf, BLIT_S);
+    }
+@@ -691,7 +701,7 @@ emit_gmem2mem_surf(struct fd_batch *batch, uint32_t base,
+    if (!rsc->valid)
+       return;
+ 
+-   if (buf == BLIT_S)
++   if (buf == BLIT_S && rsc->stencil)
+       rsc = rsc->stencil;
+ 
+    offset =
+@@ -732,7 +742,8 @@ fd5_emit_tile_gmem2mem(struct fd_batch *batch, const struct fd_tile *tile)
+       struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
+ 
+       if (!rsc->stencil || (batch->resolve & FD_BUFFER_DEPTH))
+-         emit_gmem2mem_surf(batch, gmem->zsbuf_base[0], &pfb->zsbuf, BLIT_ZS);
++         emit_gmem2mem_surf(batch, gmem->zsbuf_base[0], &pfb->zsbuf,
++                            pfb->zsbuf.format == PIPE_FORMAT_S8_UINT ? BLIT_S : BLIT_ZS);
+       if (rsc->stencil && (batch->resolve & FD_BUFFER_STENCIL))
+          emit_gmem2mem_surf(batch, gmem->zsbuf_base[1], &pfb->zsbuf, BLIT_S);
+    }
+-- 
+2.56.1
+
