@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:25:00 +0100
+Subject: [PATCH] freedreno: put the first vertex of indirect draws in the right
+ place
+
+For an indirect draw the first vertex is copied from the draw buffer into
+the driver constants, always to the first one. That is draw_id; the shader
+reads the first vertex from vtxid_base, which stayed 0.
+
+Copy it to vtxid_base. On a5xx, also wait for the copy before the
+constants are loaded from it.
+
+Assisted-by: LLM
+---
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_const.h b/src/gallium/drivers/freedreno/ir3/ir3_const.h
+index 29e418f..9b22f51 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_const.h
++++ b/src/gallium/drivers/freedreno/ir3/ir3_const.h
+@@ -527,8 +527,14 @@ ir3_emit_driver_params(const struct ir3_shader_variant *v,
+       }
+ 
+       /* copy index_bias or start from draw params: */
+-      ctx->screen->mem_to_mem(ring, vertex_params_rsc, 0, indirect->buffer,
+-                              src_off, 1);
++      ctx->screen->mem_to_mem(
++         ring, vertex_params_rsc,
++         offsetof(struct ir3_driver_params_vs, vtxid_base), indirect->buffer,
++         src_off, 1);
++
++      /* the constants are loaded from the copy right away: */
++      if (ctx->screen->gen == 5)
++         OUT_PKT7(ring, CP_WAIT_MEM_WRITES, 0);
+ 
+       emit_const_prsc(ring, v, offset * 4, 0, vertex_params_area,
+                       vertex_params_rsc);
+-- 
+2.51.0
