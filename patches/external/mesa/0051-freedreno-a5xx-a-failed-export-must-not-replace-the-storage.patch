@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:36:24 +0100
+Subject: [PATCH] freedreno/a5xx: a failed export must not replace the storage
+
+When a BO cannot be exported, fd_resource_get_handle() gives the resource
+new storage and tries again. On a5xx every BO can be exported, so that
+does not help: an export only fails there for another reason, for
+instance when the process has no free file descriptor. If the texture was
+exported before, the first importer then keeps the old storage and no
+longer sees what is drawn. Return the error instead.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index a73121f..d5508e8 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -1163,3 +1163,8 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
+ 
+-   if (!ret && !(prsc->bind & PIPE_BIND_SHARED)) {
++   /* Not on a5xx: every BO there can be exported, so new storage does not help
++    * a failed export.  It would flush the batches of other contexts from this
++    * thread, and leave an earlier importer with the old BO.
++    */
++   if (!ret && !(prsc->bind & PIPE_BIND_SHARED) &&
++       !is_a5xx(fd_screen(pscreen))) {
+ 
+-- 
+2.56.1
+
