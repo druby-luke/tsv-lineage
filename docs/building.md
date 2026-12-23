@@ -3,7 +3,7 @@
 ## 1. Set up the build host
 
 Use x86-64 Linux, Bash and a case-sensitive filesystem with at least **350 GiB
-free**. Dependencies are listed in the [Dockerfile](Dockerfile).
+free**. Dependencies are listed in the [Dockerfile](../Dockerfile).
 
 From this checkout, start the Docker builder:
 
@@ -45,7 +45,8 @@ git -C "$DEVICE" submodule update --init --recursive
 Outside Docker, replace `/integration` with this checkout's absolute path.
 Use a real device directory, not a symlink.
 
-Commit any local device-tree edits, then sync sources and apply the patch queues:
+`repo init` reads the manifest from the device-tree commit in `SOURCE_REV`.
+Commit any manifest edits before syncing:
 
 ```sh
 SOURCE_REV=$(git -C "$DEVICE" rev-parse HEAD)
@@ -64,9 +65,9 @@ for new checkouts.
 
 ### Update an existing source tree
 
-When `manifests/locked.xml` changes (for example after pulling a newer
-revision of this repository), reset the patched projects first, because the
-patch helper leaves its changes uncommitted:
+Before syncing a new manifest revision, return the patched projects to a clean
+state so you can reapply the queues. The commands below discard uncommitted
+changes and remove untracked files in those projects. Save any local work first.
 
 ```sh
 find "$DEVICE/patches" -name '*.patch' -exec dirname {} \; | sort -u \
@@ -75,15 +76,27 @@ find "$DEVICE/patches" -name '*.patch' -exec dirname {} \; | sort -u \
   done
 ```
 
-Then repeat the `repo init` and `repo sync` commands above with the new
-`SOURCE_REV`, and apply the patch queues again. If `repo sync` reports that a
-project's hooks or remote differ, LineageOS has moved that project to a fork of
-its own (as some security-bulletin projects were in December 2026): rerun the
-sync with `--force-sync` after confirming the project has no local changes.
+Then set `SOURCE_REV` to the new device-tree commit, repeat `repo init` and
+`repo sync`, and apply the patch queues again. If a changed manifest remote
+causes `repo sync` to report a project mismatch, rerun with `--force-sync`
+only after confirming the affected project has no local changes.
 
 ## 3. Extract firmware
 
-### Firmware inputs
+For release builds, use the [mixed 211116.114 profile](../config/firmware-CD_18781Y.211116.114-v111-adsp-wifi.sha256).
+Assemble it from two stock releases or extract it from a vendor image that
+already contains the mixed profile. Keep firmware inputs and built vendor images private.
+
+With Docker, keep inputs in this checkout's `private/` directory. In the build
+shell, set:
+
+```sh
+PRIVATE=/integration/private
+```
+
+On native Linux, set `PRIVATE` to the absolute path of the input directory.
+
+### Assemble from stock releases
 
 | Input | Origin |
 |---|---|
@@ -92,94 +105,46 @@ sync with `--force-sync` after confirming the project has no local changes.
 | Wi-Fi | Stock modem board/firmware/OTP; the helper creates the ath10k container |
 | Speaker DSP tuning | [Community board firmware](https://gitlab.com/kaechele/postmarketos-vendor-lenovo-cd-18781y), `sound/tas5728m_dsp_lenovo_cd-18781y.bin` |
 
-Recorded checksum sets are listed in [`config/firmware-*.sha256`](config/).
-Use modem and vendor files from the same stock release and the separately
-sourced community speaker tuning file. The helper converts the stock register
-pairs to `qcom/msm8953/lenovo/cd-18781y/tas5782mRCA1.bin` for `tas2781` and
-verifies the calibrated output. Use this converter rather than a prebuilt RCA:
-the generated profiles keep the amp soft-muted until the playback DAI starts.
-It requires a complete checksum match and refuses an existing output directory.
+Keep each release's modem and vendor images together. Use the community speaker
+tuning file for both releases; the extractor converts and verifies it.
 
-For [211116.114](config/firmware-CD_18781Y.211116.114.sha256), the source is
+For [211116.114](../config/firmware-CD_18781Y.211116.114.sha256), the source is
 `ota.211116.1637047970.V114-user.zip` (SHA-256:
 `c41625b1ce3ee125841a524f8f7d80c166bff2937da328b5badf54ca38b1bf29`).
-Use `firmware-update/NON-HLOS.bin` as the modem image and reconstruct the raw
-vendor image from `vendor.transfer.list` and `vendor.new.dat.br` for `--stock`.
-The OTA does not include the separate DSP partition image used for Fluence.
+Save `firmware-update/NON-HLOS.bin` as `modem-v114.img` and reconstruct
+`vendor-v114.img` from `vendor.transfer.list` and `vendor.new.dat.br`. The
+OTA does not include the separate DSP image used for Fluence.
 
-Use the [mixed 211116.114 profile](config/firmware-CD_18781Y.211116.114-v111-adsp-wifi.sha256)
-for release builds. Extract each stock release separately first. Use the
-complete `adsp.*` set and `ath10k/QCA9379/hw1.0/firmware-sdio-5.bin` from
-`210507.111`, which has newer Lenovo ADSP and Wi-Fi builds. Use the 211116.114
-outputs for the other paths. Pure stock profiles remain available for
-reproducing or comparing older builds.
-
-For another stock version, put `--allow-unknown` before `--stock` or
-`--android-vendor` to bypass known-set checksums with a warning. Missing or empty
-files still fail, and the calibrated speaker RCA checksum cannot be bypassed.
-This override does not establish compatibility.
-Keep firmware private; redistribution permission is not assumed.
-
-With Docker, keep inputs in this checkout's `private/` directory, mounted at
-`/integration/private` in the builder. In the build shell, set:
-
-```sh
-PRIVATE=/integration/private
-```
-
-On native Linux, set `PRIVATE` to the directory holding your private inputs.
-
-### Read stock partitions with EDL
-
-Run these on the host from this checkout, using your configured EDL installation:
+Alternatively, read `modem` and `vendor` from a device running stock Android.
+On the host, from this checkout, use EDL (example for 211116.114):
 
 ```sh
 mkdir -p private
-edl r modem private/modem.img
-edl r vendor private/vendor.img
+edl r modem private/modem-v114.img
+edl r vendor private/vendor-v114.img
 ```
 
-Put the community speaker DSP file listed above in the same directory. Then,
-in the build shell:
+If you have root ADB and a read-only `/vendor` mount, you can read the same
+stock partitions instead:
+
+```sh
+mkdir -p private
+adb exec-out cat /dev/block/by-name/modem > private/modem-v114.img
+adb exec-out cat /dev/block/by-name/vendor > private/vendor-v114.img
+```
+
+Place the stock 210507.111 inputs alongside those files as `modem-v111.img` and
+`vendor-v111.img`. In the build shell, extract each pair to a separate directory.
+Repeat this command with `v111` in place of `v114` for the older release:
 
 ```sh
 bash "$DEVICE/tools/extract-firmware.sh" --stock \
-  "$PRIVATE/modem.img" "$PRIVATE/vendor.img" "$PRIVATE/tas5728m_dsp_lenovo_cd-18781y.bin" \
-  "$DEVICE/firmware"
+  "$PRIVATE/modem-v114.img" "$PRIVATE/vendor-v114.img" \
+  "$PRIVATE/tas5728m_dsp_lenovo_cd-18781y.bin" "$PRIVATE/firmware-v114"
 ```
 
-### Read firmware with root ADB
-
-Alternatively, reuse the vendor image from a known mixed-profile build, or read
-it from a device already running this port. The helper uses the calibrated RCA
-if present or converts the raw speaker tuning from an older vendor image.
-Reading from the device requires root ADB and a read-only `/vendor` mount:
-
-```sh
-mkdir -p private
-adb exec-out cat /dev/block/by-name/vendor > private/vendor.img
-```
-
-Then, in the build shell:
-
-```sh
-bash "$DEVICE/tools/extract-firmware.sh" --android-vendor \
-  "$PRIVATE/vendor.img" "$DEVICE/firmware"
-```
-
-For stock Android, also read `modem` on the host and use the `--stock` extraction
-command above with the speaker DSP file:
-
-```sh
-adb exec-out cat /dev/block/by-name/modem > private/modem.img
-```
-
-### Assemble the release profile
-
-If starting from stock, extract the two releases into separate directories using
-the `--stock` command above with different inputs and output paths. With the
-V114 extraction in `$PRIVATE/firmware-v114` and the V111 extraction in
-`$PRIVATE/firmware-v111`, assemble the release tree:
+Once both extractions succeed, use V114 as the base and take the ADSP files and
+Wi-Fi firmware from V111. Leave `$DEVICE/firmware` absent until this step:
 
 ```sh
 test ! -e "$DEVICE/firmware" &&
@@ -189,13 +154,39 @@ test ! -e "$DEVICE/firmware" &&
     "$DEVICE/firmware/ath10k/QCA9379/hw1.0/"
 ```
 
-Verify the release tree, whether assembled from stock or extracted from an
-existing mixed-profile vendor image:
+### Reuse a mixed-profile vendor image
+
+Instead of assembling from stock, use a raw vendor image from a build known to
+contain the mixed profile. To read it from a running device, use root ADB
+with `/vendor` mounted read-only. On the host, from this checkout:
+
+```sh
+mkdir -p private
+adb exec-out cat /dev/block/by-name/vendor > private/vendor.img
+```
+
+In the build shell, extract the firmware:
+
+```sh
+bash "$DEVICE/tools/extract-firmware.sh" --android-vendor \
+  "$PRIVATE/vendor.img" "$DEVICE/firmware"
+```
+
+### Verify the release profile
+
+Check the firmware tree before adding Fluence:
 
 ```sh
 (cd "$DEVICE" && cd firmware && sha256sum --check \
   ../config/firmware-CD_18781Y.211116.114-v111-adsp-wifi.sha256)
 ```
+
+For a comparison build, you can extract a single stock release directly to
+`$DEVICE/firmware`. The [stock checksum sets](../config/) list the known
+profiles. To try an unlisted version, put `--allow-unknown` before `--stock`
+or `--android-vendor`. This accepts an unknown set with a warning; required
+files and the calibrated speaker checksum still have to pass. It does not
+establish compatibility.
 
 ### Add the private Fluence firmware
 
@@ -213,8 +204,7 @@ python3 "$DEVICE/tools/extract-fluence.py" --stock-dsp "$PRIVATE/dsp.img" \
 To reuse the packaged files from a private vendor image with both Fluence
 routes, pass that image and omit `--stock-dsp`. For older or recognition-only
 vendor images, use the stock inputs. The extractor requires matching hashes.
-Keep the inputs and built vendor images private. See [Fluence audio](audio/fluence/README.md)
-for runtime behavior and diagnostics.
+See [Fluence audio](../audio/fluence/README.md) for runtime behavior and diagnostics.
 
 ## 4. Build Android images
 
@@ -234,7 +224,9 @@ For the experimental software echo cancellation build, export
 `THINKSMART_VOICE_AEC=true` before `lunch` and build `vendorimage`.
 Unset the variable for the standard build.
 
-Set the output paths and add Android's host tools to `PATH`:
+Set the output paths and add Android's host tools to `PATH`. Use an output
+directory that does not already exist so the image set cannot pick up files
+from an earlier build:
 
 ```sh
 PRODUCT="$PWD/out/target/product/thinksmart"
@@ -263,8 +255,7 @@ Upstream uses public test signing credentials, not a private secure-boot key.
 
 ## 6. Prepare boot, system and vendor images
 
-The Android build's `boot.img` is a payload, not a full physical boot image.
-Use the matching DTB from the same build:
+Pair the Android boot payload with the DTB from the same build:
 
 ```sh
 DTB="$PRODUCT/obj/KERNEL_OBJ/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dtb"
@@ -278,7 +269,7 @@ Use this device's full physical 32 MiB boot backup containing lk2nd, never
 another unit's. Reuse an existing backup while the installed lk2nd is unchanged.
 
 If you need a new backup, read it on the host from this checkout with root ADB,
-or use the EDL backup command in [FLASHING.md](FLASHING.md):
+or use the EDL backup command in the [flashing guide](flashing.md):
 
 ```sh
 mkdir -p private
@@ -340,9 +331,8 @@ cp "$PRODUCT/cache.img" "$FLASH/cache-wipe.img"
 
 ### Metadata (OEM)
 
-Create a journaled ext4 filesystem for the stock 100 MiB OEM partition, using
-the compiled SELinux contexts from this Android build. Android initializes its
-metadata state on first boot.
+Create a journaled ext4 filesystem for the OEM partition using the compiled
+SELinux contexts from this Android build.
 
 ```sh
 mkdir "$PRODUCT/empty-metadata"
@@ -351,9 +341,6 @@ mkuserimg_mke2fs -s -T 0 -I 256 -L metadata \
   "$PRODUCT/obj/ETC/file_contexts.bin_intermediates/file_contexts.bin"
 rmdir "$PRODUCT/empty-metadata"
 ```
-
-Wipe OEM (`/metadata`) only alongside userdata/cache for a clean install,
-never on its own during a data-preserving update.
 
 ## 8. Prepare recovery (optional)
 
@@ -377,7 +364,7 @@ device before distributing it; signing alone does not make it boot-compatible.
 Copy the flashing guide:
 
 ```sh
-cp "$DEVICE/FLASHING.md" "$FLASH/FLASHING.md"
+cp "$DEVICE/docs/flashing.md" "$FLASH/FLASHING.md"
 ```
 
 If you generated wipe images, append their expanded sizes and hashes for
@@ -400,15 +387,11 @@ readback verification:
 ) >> "$FLASH/FLASHING.md"
 ```
 
-Hash only the recorded expanded lengths when checking wipe-image readbacks;
-userdata has an unwritten tail outside its filesystem.
-
 Finally, checksum the prepared images and guide:
 
 ```sh
 (cd "$FLASH" && sha256sum *.img FLASHING.md > SHA256SUMS)
 ```
 
-The prepared files are in `flash-images/`. Follow [FLASHING.md](FLASHING.md)
-for installation or updates. Keep firmware inputs and device backups outside
-that directory.
+The prepared files are in `flash-images/`. Follow the [flashing guide](flashing.md)
+for installation or updates.

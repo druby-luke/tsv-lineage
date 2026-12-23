@@ -1,113 +1,51 @@
-# ThinkSmart View: mainline LineageOS
+# LineageOS for Lenovo ThinkSmart View
 
-Unofficial device tree for **Lenovo ThinkSmart View CD-18781Y**.
-Standard Android `repo`, `lunch` and `m`; no separate build system.
+An unofficial LineageOS 24.0 (Android 17) port for the Lenovo ThinkSmart View
+CD-18781Y, using the msm8953-mainline Linux 7.3 development kernel. It builds
+with Android's standard `repo`, `lunch`, and `m` tools.
 
 ## Status
 
-LineageOS 24.0 / Android 17 with msm8953-mainline Linux 7.3 develop.
-Boots to the Android UI with root ADB.
+The experimental userdebug build boots to the Android UI with root ADB.
+Verified boot is disabled. SELinux is enforcing, with the inherited
+`su` and `backuptool` domains permissive.
 
-| Hardware / feature | Status |
-|---|---|
-| Display and backlight | Working |
-| Touchscreen and single-tap screen wake | Working |
-| GPU acceleration | Working |
-| Wi-Fi | Working |
-| Bluetooth LE scanning | Working |
-| Audio streaming and microphone capture | Working |
-| Ambient-light and proximity sensor readings | Working |
-| Accelerometer | Working |
-| Thermal sensors | Working |
-| RTC | Working |
-| Internal storage | Working |
-| Hardware AVC/H.264 decoding | Up to 1920×1088 at 60 fps or 1280×720 at 136 fps, 40 Mb/s |
-| Hardware HEVC/H.265 Main decoding | Up to 1920×1088 at 50 fps or 1280×720 at 90 fps, 20 Mb/s |
-| Hardware VP8 and VP9 Profile 0 decoding | Up to 1920×1088 (or portrait), 90 fps, 100 Mb/s |
-| Camera | Working (S5KC505A) |
-| Full system suspend | Not working |
+Working hardware:
 
-OTA installation is not supported. This is an experimental userdebug build
-with enforcing SELinux and verified boot disabled. The inherited userdebug
-`su` and `backuptool` domains remain permissive.
+- Display, backlight, touchscreen, and single-tap wake
+- GPU acceleration, camera, and hardware video decoding (H.264, H.265 Main,
+  VP8, and VP9 Profile 0; see the [codec limits](config/media_codecs_c2.xml))
+- Wi-Fi and Bluetooth LE scanning
+- Audio playback and microphone capture
+- Ambient light, proximity, accelerometer, and thermal sensors
+- RTC and internal storage
 
-The security patch level shown in Settings is the string LineageOS sets for
-the branch. The build contains the LineageOS sources at the revisions in the
-[locked manifest](manifests/locked.xml), which can already include fixes from a
-later bulletin before LineageOS updates that string.
+Full system suspend does not work.
 
-Known issue: on the first boot after a clean install, Wi-Fi can fail to come up
-(no `wlan0`, the Wi-Fi switch cannot be turned on). Reboot once; it does not
-recur on later boots. See [FLASHING.md](FLASHING.md#first-boot).
+## Build and install
 
-## Contents and requirements
+- [Build the images](docs/building.md). Proprietary firmware is not included.
+- [Install or update over EDL](docs/flashing.md). OTA updates are not supported.
 
-| Item | Location / requirement |
-|---|---|
-| Device build definitions | Root `*.mk` and `Android.bp` |
-| Runtime configuration and firmware lists | `config/` |
-| Batteryless health HAL and device tests | `health/` |
-| Platform / mainline sources | LineageOS `lineage-24.0`; exact revisions in the [locked manifest](manifests/locked.xml) |
-| Community kernel configuration | `upstream/xiaomi-mainline` Git submodule |
-| Changes to upstream projects | `patches/<Android project path>/0001-description.patch` |
-| Private firmware | 29 files; recorded checksum sets per stock release in [`config/firmware-*.sha256`](config/); not distributed |
-| Build host | x86-64 Linux; dependencies in [Dockerfile](Dockerfile); budget **350 GiB free** |
-| Installation | Stock GPT and working [EDL](https://github.com/bkerler/edl) setup; see [FLASHING.md](FLASHING.md) |
+There's also an [experimental web-based EDL flasher](https://tsv.chrs.pw/)
+([source code](https://github.com/salaman/tsv-flasher)).
 
-## Build
+## Repository contents
 
-Follow [BUILDING.md](BUILDING.md) for source setup, firmware extraction,
-Android and lk2nd builds, wipe-image generation, and flashable-image preparation.
-
-## Installation
-
-**EDL partition writes only.** lk2nd fastboot writes have reported success while
-incomplete. Fastboot is for identification or RAM recovery, not installation.
-
-See [FLASHING.md](FLASHING.md) for initial installation, data-preserving updates,
-and recovery factory-reset behavior. A generic physical `boot.img`
-contains signed lk2nd in its first 512 KiB and the Android payload after it;
-the Android build's bare `boot.img` is **not** directly EDL-flashable.
-
-Updates write matching boot/system/vendor images and preserve userdata, cache
-and OEM (`/metadata`). Clean installation additionally writes fresh prepared
-userdata/cache/metadata images, **erasing user data and Android metadata**.
-Both preserve GPT, aboot, persist and radio firmware. OTA ZIP installation is
-not supported.
-
-## Crash logs
-
-Ramoops uses 1 MiB of reserved RAM to retain crash records and the kernel
-console across warm reboots, **not cold resets or power loss**. Kernel panics
-request a warm reboot after 10 seconds; the hardware watchdog can also reset a
-hung system.
-
-The GPU watchdog handles a narrower failure: after a one-minute startup grace
-period, it requests a warm reboot if MSM reports the same stalled ring and
-fences for at least 25 seconds. It saves the ring and fence numbers in
-`/data/vendor/thinksmart_gpu_watchdog/last_reboot` before rebooting. That file
-also prevents another automatic GPU reboot until the monitor sees 15 minutes
-without a hangcheck report. The regular hardware watchdog is unchanged.
-
-Collect logs after an unexpected reboot, before rebooting again:
-
-```sh
-adb root
-adb wait-for-device
-adb pull /sys/fs/pstore crash-pstore
-adb shell dumpsys dropbox --print SYSTEM_LAST_KMSG > last-kmsg.txt
-adb unroot
-```
-
-Android also archives the console tail in `SYSTEM_LAST_KMSG`. These are
-diagnostic logs, not a full memory dump; a hard lockup may leave only the last
-console messages. Keep collected logs private.
+- The root `*.mk` files and `Android.bp` define the Android device build.
+  [`config/`](config/) holds runtime configuration and firmware checksums.
+- The [locked manifest](manifests/locked.xml) pins the Android and kernel
+  sources. [`patches/`](patches/) holds patch queues by Android project path.
+  [`kconfigs/`](kconfigs/) and the `upstream/xiaomi-mainline` submodule supply
+  kernel configuration.
+- Device-specific code includes the [batteryless health HAL](health/),
+  [Fluence audio](audio/fluence/README.md), and the [GPU watchdog](watchdog/).
+  See [crash logs](docs/crash-logs.md) for what to collect after a reboot.
 
 ## Source credits and licensing
 
-External Android/kernel projects are synced with Android `repo`, not copied
-here. Patch mailboxes carry authorship, source references, base revisions and
-local adaptation notes; preserve upstream authors and signoffs when rebasing.
+Patch mailboxes record authorship, source references, base revisions and local
+adaptations. Preserve upstream authors and signoffs when rebasing.
 
 | Material | Source / licensing |
 |---|---|

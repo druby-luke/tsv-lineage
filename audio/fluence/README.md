@@ -1,7 +1,7 @@
 # ThinkSmart Fluence audio
 
 The ADSP listener serves two signed Lenovo modules from the read-only vendor
-partition. It does not process audio samples. See [BUILDING.md](../../BUILDING.md#add-the-private-fluence-firmware)
+partition. It does not process audio samples. See the [build guide](../../docs/building.md#add-the-private-fluence-firmware)
 for the firmware inputs and extraction command.
 
 TinyHAL selects DSP processing for compatible `VOICE_RECOGNITION` capture
