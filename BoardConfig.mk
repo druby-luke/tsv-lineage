@@ -36,6 +36,9 @@ BOARD_USERDATAIMAGE_FILE_SYSTEM_TYPE := ext4
 MAINLINE_QCOM_KERNEL_PARAMS :=
 MAINLINE_COMMON_ANDROIDBOOT_PARAMS := $(filter-out androidboot.boot_devices=any,$(MAINLINE_COMMON_ANDROIDBOOT_PARAMS))
 MAINLINE_COMMON_KERNEL_PARAMS := $(filter-out binder.impl=rust panic=-1,$(MAINLINE_COMMON_KERNEL_PARAMS))
+# The common config asks for a 4 MiB kernel log. The kernel adds 112 bytes of bookkeeping per 32 bytes of log, so that
+# takes 18 MiB of RAM; 1 MiB takes 4.5.
+MAINLINE_COMMON_KERNEL_PARAMS := $(patsubst log_buf_len=%,log_buf_len=1M,$(MAINLINE_COMMON_KERNEL_PARAMS))
 BOARD_KERNEL_CMDLINE := \
     $(MAINLINE_COMMON_ANDROIDBOOT_PARAMS) \
     $(MAINLINE_COMMON_KERNEL_PARAMS) \
