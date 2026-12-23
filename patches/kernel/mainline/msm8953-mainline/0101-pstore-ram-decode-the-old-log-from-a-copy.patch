@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:40:00 +0100
+Subject: [PATCH] pstore/ram: decode the old log from a copy in normal memory
+
+With ECC on, ramoops checks the log of the previous boot when it probes.
+The Reed-Solomon decoder reads every byte once per parity symbol, and the
+buffer is mapped uncached. For the 1 MiB region of the ThinkSmart View that
+takes 1.4 to 2.1 s of the kernel start after a reboot.
+
+At probe, copy each block to normal memory, decode it there and write it back
+only when it was corrected. That takes 0.2 to 0.3 s.
+
+A later read of the records keeps decoding in place: a crash dump can be
+written at the same time, and writing back a whole block could overwrite it.
+
+Assisted-by: LLM
+---
+diff --git a/fs/pstore/ram_core.c b/fs/pstore/ram_core.c
+--- a/fs/pstore/ram_core.c
++++ b/fs/pstore/ram_core.c
+@@ -155,15 +155,26 @@
+ 				  prz->par_header);
+ }
+ 
+-static void persistent_ram_ecc_old(struct persistent_ram_zone *prz)
++static void persistent_ram_ecc_old(struct persistent_ram_zone *prz, bool probe)
+ {
+ 	struct persistent_ram_buffer *buffer = prz->buffer;
+ 	uint8_t *block;
+ 	uint8_t *par;
++	uint8_t *copy = NULL;
+ 
+ 	if (!prz->ecc_info.ecc_size)
+ 		return;
+ 
++	/*
++	 * The decoder reads every byte once per parity symbol. The buffer is
++	 * mapped uncached, so decode a copy and write a block back only when
++	 * it was corrected. Only at probe: later a crash dump can be written
++	 * at the same time, and writing back a whole block could overwrite it.
++	 * Without memory for the copy, decode in place.
++	 */
++	if (probe)
++		copy = kmalloc(prz->ecc_info.block_size, GFP_KERNEL);
++
+ 	block = buffer->data;
+ 	par = prz->par_buffer;
+ 	while (block < buffer->data + buffer_size(prz)) {
+@@ -171,8 +182,12 @@
+ 		int size = prz->ecc_info.block_size;
+ 		if (block + size > buffer->data + prz->buffer_size)
+ 			size = buffer->data + prz->buffer_size - block;
+-		numerr = persistent_ram_decode_rs8(prz, block, size, par);
++		if (copy)
++			memcpy_fromio(copy, block, size);
++		numerr = persistent_ram_decode_rs8(prz, copy ?: block, size, par);
+ 		if (numerr > 0) {
++			if (copy)
++				memcpy_toio(block, copy, size);
+ 			pr_devel("error in block %p, %d\n", block, numerr);
+ 			prz->corrected_bytes += numerr;
+ 		} else if (numerr < 0) {
+@@ -182,6 +197,8 @@
+ 		block += prz->ecc_info.block_size;
+ 		par += prz->ecc_info.ecc_size;
+ 	}
++
++	kfree(copy);
+ }
+ 
+ static int persistent_ram_init_ecc(struct persistent_ram_zone *prz,
+@@ -287,7 +304,8 @@
+ 	return ret;
+ }
+ 
+-void persistent_ram_save_old(struct persistent_ram_zone *prz)
++static void __persistent_ram_save_old(struct persistent_ram_zone *prz,
++				      bool probe)
+ {
+ 	struct persistent_ram_buffer *buffer = prz->buffer;
+ 	size_t size = buffer_size(prz);
+@@ -308,7 +326,7 @@
+ 		persistent_ram_free_old(prz);
+ 
+ 	if (!prz->old_log) {
+-		persistent_ram_ecc_old(prz);
++		persistent_ram_ecc_old(prz, probe);
+ 		prz->old_log = kvzalloc(size, GFP_KERNEL);
+ 	}
+ 	if (!prz->old_log) {
+@@ -321,6 +339,11 @@
+ 	memcpy_fromio(prz->old_log + size - start, &buffer->data[0], start);
+ }
+ 
++void persistent_ram_save_old(struct persistent_ram_zone *prz)
++{
++	__persistent_ram_save_old(prz, false);
++}
++
+ int notrace persistent_ram_write(struct persistent_ram_zone *prz,
+ 	const void *s, unsigned int count)
+ {
+@@ -551,7 +574,7 @@
+ 		} else {
+ 			pr_debug("found existing buffer, size %zu, start %zu\n",
+ 				 buffer_size(prz), buffer_start(prz));
+-			persistent_ram_save_old(prz);
++			__persistent_ram_save_old(prz, true);
+ 		}
+ 	} else {
+ 		pr_debug("no valid data in buffer (sig = 0x%08x)\n",
+-- 
+2.51.0
