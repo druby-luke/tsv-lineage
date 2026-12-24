@@ -3,3 +3,6 @@
 
 # Keep device-node publication responsive during parallel APEX activation.
 parallel_ueventd_main_loop enabled
+# One worker: with more, two threads can look up the same SELinux label at once
+# and one gets half of it. The camera nodes then stay closed until a reboot.
+parallel_ueventd_main_loop_max_workers 1
