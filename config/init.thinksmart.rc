@@ -51,8 +51,26 @@ on early-boot
     # Start probing after firmware_mounts_complete so missing calibration files fail promptly.
     exec u:r:vendor_modprobe:s0 root system -- /vendor/bin/modprobe -s -d /vendor/lib/modules ath10k_sdio
 
-# Reduce frequency churn on the shared CPU policy without pinning its clock.
+# Boot Android at the top CPU clock, for at most 60 seconds. The timer sets both
+# governors itself: without the timer the clock stays on schedutil, and init runs
+# no property triggers while its boot is stuck.
+service vendor.boot-clock-timer /vendor/bin/sh -c "echo performance > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor; /vendor/bin/sleep 60; echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor"
+    user root
+    group root
+    seclabel u:r:vendor_thinksmart_boot_clock:s0
+    disabled
+    oneshot
+
+on early-init
+    start vendor.boot-clock-timer
+
 on property:sys.boot_completed=1
+    stop vendor.boot-clock-timer
+
+# Boot completed or time is up. The rate limit reduces frequency churn on the
+# shared CPU policy without pinning its clock.
+on property:init.svc.vendor.boot-clock-timer=stopped
+    write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor schedutil
     write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 5000
 
 # Adreno 506: use Mesa GMEM tiling instead of the qcom-common "sysmem" quirk.
