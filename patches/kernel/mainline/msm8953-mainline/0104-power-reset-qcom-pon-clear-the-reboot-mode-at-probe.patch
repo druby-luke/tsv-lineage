@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:00:19 +0100
+Subject: [PATCH] power: reset: qcom-pon: clear the reboot mode at probe
+
+"reboot recovery" writes the recovery mode to the PMIC and boot-recovery
+to misc. The stock boot loader acts on misc and starts the recovery
+directly, without lk2nd, so the mode stays in the PMIC. On the next plain
+restart misc is empty and the start goes through lk2nd, which reads the
+old mode and starts the recovery once more. The kernel only writes the
+register for a known mode, so a plain restart does not clear it.
+
+Clear it at probe, before the reboot notifier is registered.
+
+Assisted-by: LLM
+---
+ drivers/power/reset/qcom-pon.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/power/reset/qcom-pon.c b/drivers/power/reset/qcom-pon.c
+index 7e108982a582..dc03828bfb73 100644
+--- a/drivers/power/reset/qcom-pon.c
++++ b/drivers/power/reset/qcom-pon.c
+@@ -73,6 +73,13 @@ static int qcom_pon_probe(struct platform_device *pdev)
+ 		pon->reboot_mode.dev = &pdev->dev;
+ 		pon->reason_shift = reason_shift;
+ 		pon->reboot_mode.write = qcom_pon_reboot_mode_write;
++
++		/*
++		 * The mode is for one start only. A boot loader that does not
++		 * clear it leaves it there for the next start.
++		 */
++		qcom_pon_reboot_mode_write(&pon->reboot_mode, 0);
++
+ 		error = devm_reboot_mode_register(&pdev->dev, &pon->reboot_mode);
+ 		if (error) {
+ 			dev_err(&pdev->dev, "can't register reboot mode\n");
+-- 
+2.56.1
+
