@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 05:30:00 +0100
+Subject: [PATCH] codec2: 2 MB decoder input buffers again for up to 1080p
+
+LineageOS commit e5ee3bf ("Raise the input buffer size for 1080p to
+16MB") made every compressed input buffer 16 MB. Venus on MSM8953
+accepts the size the client sets and caps it at 8 MB. A player keeps
+several of these buffers, so one 720p video held about 130 MB more than
+it needs.
+
+Venus' own estimate is 1.5 MB for 1920x1088, but up to 5.6 MB for
+streams just below 1280x720. That larger one is not used here:
+V4L2Decoder sets the input format with size 0x0 and allocates the input
+queue once.
+
+Go back to 2 MB. Measured on the ThinkSmart View with 21 clips
+(H.264/HEVC/VP9, 1080p, whole quality range), each big clip also run
+isolated so one clip's firmware error cannot spoil the next: every
+clip that plays has its largest input picture at or below 2,071,985
+bytes; the smallest picture that fails is 2,121,940 bytes, and it
+fails on the unpatched 16 MB default too, isolated, with a buffer
+that fits - the hardware decoder errors out and the venus firmware
+logs a system error. Pictures between 2,071,985 and 2,121,940 bytes
+are untested (adjacent quality steps of the test content). Without a
+hint a picture above the buffer is refused before it reaches the
+hardware. An explicit max-input-size of 4 MB grows both the client
+input buffer and the negotiated input plane (2,097,152 to 4,194,304
+bytes), so a client that needs more still gets it.
+
+The 4K default keeps its own constant at 64 MB; this patch changes only
+the up-to-1080p default.
+
+Assisted-by: LLM
+Origin: Local ThinkSmart View port
+Source: https://github.com/LineageOS/android_external_v4l2_codec2
+Base-commit: 6685af1c65467d0b550d7b904418f65059bc3cbb
+Apply in filename order within this project.
+
+---
+--- a/components/DecodeInterface.cpp
++++ b/components/DecodeInterface.cpp
+@@ -26,9 +26,9 @@
+ // when using higher bitrates, like 1Mb/s on slower devices. Also, this brings up compability
+ // with the Chrome browser as it is using 2MB buffer size for a 1080p stream, ref:
+ // https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/gpu_video_encode_accelerator_helpers.cc;l=25
+-constexpr size_t kInputBufferSizeFor1080p = 16 * 1024 * 1024;  // 16MB
++constexpr size_t kInputBufferSizeFor1080p = 2 * 1024 * 1024;  // 2MB
+ // Input bitstream buffer size for up to 4k streams.
+-constexpr size_t kInputBufferSizeFor4K = 4 * kInputBufferSizeFor1080p;
++constexpr size_t kInputBufferSizeFor4K = 64 * 1024 * 1024;  // 64MB
+ 
+ size_t calculateInputBufferSize(size_t area) {
+     if (area > k4KArea) {
