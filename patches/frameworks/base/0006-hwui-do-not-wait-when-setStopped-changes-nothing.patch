@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:30:00 +0000
+Subject: [PATCH] hwui: do not wait for RenderThread when setStopped() changes nothing
+
+After every reported draw ViewRootImpl passes its stopped state to the
+renderer again. RenderProxy waits until RenderThread has run that call, so
+the UI thread stands still until the frame has been drawn, while
+CanvasContext does nothing when the value is unchanged.
+
+Return early in that case. A real change still waits, and so does every
+path that takes the surface away.
+
+ThinkSmart View, cold starts of Settings, the clock and the browser: the
+wait of 44 to 74 ms in the first frame is gone and the UI thread is free
+47 to 86 ms sooner. The first frame itself is not faster.
+
+Assisted-by: LLM
+---
+diff --git a/libs/hwui/renderthread/RenderProxy.cpp b/libs/hwui/renderthread/RenderProxy.cpp
+--- a/libs/hwui/renderthread/RenderProxy.cpp
++++ b/libs/hwui/renderthread/RenderProxy.cpp
+@@ -189,6 +189,10 @@
+ }
+ 
+ void RenderProxy::setStopped(bool stopped) {
++    // ViewRootImpl calls this after every reported draw. Do not wait for the frame
++    // in progress on RenderThread when there is nothing to change.
++    if (mStopped == stopped) return;
++    mStopped = stopped;
+     mRenderThread.queue().runSync([this, stopped]() { mContext->setStopped(stopped); });
+ }
+ 
+diff --git a/libs/hwui/renderthread/RenderProxy.h b/libs/hwui/renderthread/RenderProxy.h
+--- a/libs/hwui/renderthread/RenderProxy.h
++++ b/libs/hwui/renderthread/RenderProxy.h
+@@ -193,6 +193,9 @@
+ 
+     DrawFrameTask mDrawFrameTask;
+ 
++    // Last value given to setStopped(), same start value as in CanvasContext.
++    bool mStopped = false;
++
+     void destroyContext();
+ 
+     // Friend class to help with bridging
