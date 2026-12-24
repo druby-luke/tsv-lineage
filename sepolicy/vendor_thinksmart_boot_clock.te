@@ -1,0 +1,6 @@
+# The timer of the boot clock in init.thinksmart.rc: a shell that sets the CPU
+# governor, sleeps and sets it back.
+type vendor_thinksmart_boot_clock, domain;
+domain_trans(init, vendor_shell_exec, vendor_thinksmart_boot_clock)
+allow vendor_thinksmart_boot_clock vendor_toolbox_exec:file rx_file_perms;
+allow vendor_thinksmart_boot_clock sysfs_devices_system_cpu:file w_file_perms;
