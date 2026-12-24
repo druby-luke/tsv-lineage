@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:04:17 +0100
+Subject: [PATCH] libselinux: publish the looked up label only when it is
+ complete
+
+selabel_lookup() writes the pointer to the label straight into the shared
+table. Another thread can see that pointer before the text behind it is
+there. ueventd looks up labels in 8 threads (parallel_ueventd_main_loop).
+
+Seen on the ThinkSmart: op=fscreate invalid_context="u:object_r:video_".
+The node /dev/v4l-subdevN then keeps the label "device", the camera
+service may not open it, and Android finds no camera until the next boot.
+
+Make the string first and publish it with release ordering. Upstream
+solved the same race with a lock in every table entry, commit 20175564fcc6
+("libselinux: support parallel selabel_lookup(3)"), which does not apply
+to the version in Android 17.
+
+Assisted-by: LLM
+
+diff --git a/libselinux/src/label.c b/libselinux/src/label.c
+index 08bbac2..518f311 100644
+--- a/libselinux/src/label.c
++++ b/libselinux/src/label.c
+@@ -145,16 +145,24 @@ static int selabel_fini(const struct selabel_handle *rec,
+ 			    bool translating)
+ {
+ 	char *path = NULL;
++	char *ctx_trans, *expected = NULL;
+ 
+ 	if (rec->spec_files)
+ 		path = rec->spec_files[0];
+ 	if (compat_validate(rec, lr, path, lr->lineno))
+ 		return -1;
+ 
+-	if (translating && !lr->ctx_trans &&
+-	    selinux_raw_to_trans_context(lr->ctx_raw, &lr->ctx_trans))
++	if (!translating || __atomic_load_n(&lr->ctx_trans, __ATOMIC_ACQUIRE))
++		return 0;
++
++	if (selinux_raw_to_trans_context(lr->ctx_raw, &ctx_trans))
+ 		return -1;
+ 
++	/* Publish the string only once it is complete. Another thread may be first. */
++	if (!__atomic_compare_exchange_n(&lr->ctx_trans, &expected, ctx_trans, false,
++					 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++		freecon(ctx_trans);
++
+ 	return 0;
+ }
+ 
+-- 
+2.56.1
+
