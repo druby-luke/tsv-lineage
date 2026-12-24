@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Date: Tue, 8 Sep 2026 13:51:45 +0000
+Subject: [PATCH] ir3: keep a5xx shaders below the descriptor window in the
+ constant file
+
+a5xx maps the descriptors of storage buffers and images into the top 64
+vec4 of the 512-vec4 constant window, at c448, so constants placed from
+c448 on read descriptors instead.
+
+Cap the fragment budget at 448 on a5xx; the compiler loads what no longer
+fits from the buffer.
+
+Signed-off-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45545>
+[backport, message rewritten: only the fragment limit. Vertex shaders have
+no storage buffers or images on a5xx and read a uniform array of 500 vec4
+correctly on an A506. A fragment shader with a uniform array of 446 to 500 vec4 draws wrong
+colours there without this patch.]
+(cherry picked from commit 07fd8b360300f28d5a09f3b8bff49a66fab35feb)
+Assisted-by: LLM
+
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+index a83cda1..4a6fd05 100644
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -325,6 +325,12 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+       compiler->max_const_frag = 512;
+       compiler->max_const_compute = 512;
+ 
++      /* a5xx maps the UAV descriptor table into the top 64 vec4 of the
++       * constant window, so the fs can use only the 448 below it.
++       */
++      if (compiler->gen == 5)
++         compiler->max_const_frag = 448;
++
+       /* Note: this will have to change if/when we support tess+GS on
+        * earlier gen's.
+        */
+-- 
+2.56.1
+
