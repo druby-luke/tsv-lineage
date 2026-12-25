@@ -44,6 +44,7 @@ PRODUCT_PACKAGES += \
     android.hardware.health-service.thinksmart \
     android.hardware.health-service.thinksmart_recovery \
     e2fsck_ramdisk \
+    emmc_wp_guard \
     fstab.thinksmart \
     fstab.thinksmart.ramdisk \
     init.thinksmart.rc \

@@ -1,0 +1,6 @@
+# emmc_wp_guard: the write protection of the eMMC and the start of the system partition
+recovery_only(`
+    allow recovery self:capability sys_rawio;
+    allowxperm recovery block_device:blk_file ioctl MMC_IOC_CMD;
+    allowxperm recovery system_block_device:blk_file ioctl HDIO_GETGEO;
+')

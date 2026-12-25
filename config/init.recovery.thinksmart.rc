@@ -6,3 +6,11 @@ service watchdogd /system/bin/watchdogd 10 20
 
 on early-init
     setprop sys.usb.configfs 1
+
+# Before the recovery starts: check the boot loader's write protection on the
+# start of the system partition and show a clear error before any sideload write.
+# The helper never writes misc and never restarts; a plain restart does not
+# clear the protection (power-on type; per the eMMC spec that clears at an eMMC
+# reset — spec expectation, not measured on the device).
+on fs
+    exec u:r:recovery:s0 root root -- /system/bin/emmc_wp_guard

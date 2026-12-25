@@ -25,6 +25,13 @@ prebuilt_etc {
     vendor: true,
 }
 
+cc_binary {
+    name: "emmc_wp_guard",
+    srcs: ["recovery/emmc_wp_guard.cpp"],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+    recovery: true,
+}
+
 prebuilt_etc {
     name: "init.recovery.thinksmart.rc",
     src: "config/init.recovery.thinksmart.rc",
